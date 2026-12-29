@@ -1,100 +1,74 @@
+import { useMemo } from 'react'
+import { FolderTree } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { LayoutGrid, RefreshCw } from 'lucide-react'
-import { useQueryClient } from '@tanstack/react-query'
-import { useNamespaces } from '@/hooks'
-import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
 import {
-    Table,
-    TableBody,
-    TableCell,
-    TableHead,
-    TableHeader,
-    TableRow,
-} from '@/components/ui/table'
+    NAMESPACE_NOUN,
+    namespaceColumns,
+    namespaceKey,
+    namespacePath,
+    namespaceRowLabel,
+    namespaceSearchText,
+    toNamespaceRows,
+    type NamespaceRow,
+} from '@/components/namespaces'
+import { DataTable } from '@/components/ui/data-table'
+import { PageHeader, RefreshButton } from '@/components/ui/page-header'
+import { useNamespaces, usePods } from '@/hooks'
+import { formatCount } from '@/lib/format'
+
+const POD_NOUN = { one: 'pod', other: 'pods' }
+
+/** The stacked layout on narrow screens. */
+function NamespaceCard({ row }: { row: NamespaceRow }) {
+    return (
+        <span className="flex items-center justify-between gap-3">
+            <span className="min-w-0 font-mono text-[0.8125rem] font-medium [overflow-wrap:anywhere]">{row.name}</span>
+            {row.pods !== null ? (
+                <span className="shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+                    {formatCount(row.pods, POD_NOUN)}
+                    {row.failing ? <span className="block font-medium text-status-warning">{row.failing} failing</span> : null}
+                </span>
+            ) : null}
+        </span>
+    )
+}
 
 export function NamespacesPage() {
     const navigate = useNavigate()
-    const queryClient = useQueryClient()
-    const { data, isLoading, isError, refetch } = useNamespaces()
-
-    const handleRefresh = () => {
-        queryClient.invalidateQueries({ queryKey: ['namespaces'] })
-    }
-
-    const handleRowClick = (ns: string) => {
-        navigate(`/namespaces/${ns}`)
-    }
-
-    if (isLoading) {
-        return (
-            <div className="flex items-center justify-center py-12">
-                <RefreshCw className="h-6 w-6 animate-spin text-muted-foreground" />
-            </div>
-        )
-    }
-
-    if (isError) {
-        return (
-            <div className="flex flex-col items-center justify-center gap-4 py-12">
-                <p className="text-destructive">Failed to load namespaces</p>
-                <Button onClick={() => refetch()}>Retry</Button>
-            </div>
-        )
-    }
+    const query = useNamespaces()
+    // The namespaces endpoint returns names only. The pod list of the whole cluster supplies the counts.
+    const pods = usePods('')
+    const names = query.data?.namespaces
+    const rows = useMemo(
+        () => (names ? toNamespaceRows(names, pods.data?.pods, pods.isError) : undefined),
+        [names, pods.data, pods.isError],
+    )
 
     return (
-        <div className="space-y-6">
-            <div className="flex items-center justify-between">
-                <div>
-                    <h1 className="text-2xl font-semibold tracking-tight">Namespaces</h1>
-                    <p className="text-sm text-muted-foreground">
-                        {data?.count || 0} namespaces found
-                    </p>
-                </div>
-                <Button variant="outline" size="sm" onClick={handleRefresh} className="gap-2">
-                    <RefreshCw className="h-4 w-4" />
-                    Refresh
-                </Button>
-            </div>
+        <>
+            <PageHeader
+                title="Namespaces"
+                description="The namespaces of this cluster. Open one to see its quotas, workloads and recent events."
+                actions={<RefreshButton onRefresh={() => Promise.all([query.refetch(), pods.refetch()])} />}
+            />
 
-            <div className="rounded-md border">
-                <Table>
-                    <TableHeader>
-                        <TableRow>
-                            <TableHead>Name</TableHead>
-                            <TableHead>Status</TableHead>
-                            {/* We don't have age/labels in the simple list API yet, just strings. 
-                                We might want to upgrade getNamespaces API later to return object details.
-                                For now, list names. 
-                            */}
-                            <TableHead className="text-right">Actions</TableHead>
-                        </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                        {data?.namespaces.map((ns) => (
-                            <TableRow
-                                key={ns}
-                                className="cursor-pointer hover:bg-muted/50"
-                                onClick={() => handleRowClick(ns)}
-                            >
-                                <TableCell className="font-mono font-medium">
-                                    <div className="flex items-center gap-2">
-                                        <LayoutGrid className="h-4 w-4 text-muted-foreground" />
-                                        {ns}
-                                    </div>
-                                </TableCell>
-                                <TableCell>
-                                    <Badge variant="outline" className="text-xs">Active</Badge>
-                                </TableCell>
-                                <TableCell className="text-right">
-                                    <Button variant="ghost" size="sm">View Details</Button>
-                                </TableCell>
-                            </TableRow>
-                        ))}
-                    </TableBody>
-                </Table>
-            </div>
-        </div>
+            <DataTable
+                data={rows}
+                query={query}
+                columns={namespaceColumns}
+                keyExtractor={namespaceKey}
+                itemName={NAMESPACE_NOUN}
+                searchValue={namespaceSearchText}
+                searchPlaceholder="Search namespaces…"
+                onRowClick={(row) => navigate(namespacePath(row.name))}
+                rowLabel={namespaceRowLabel}
+                mobileRender={(row) => <NamespaceCard row={row} />}
+                empty={{
+                    icon: FolderTree,
+                    title: 'No namespaces',
+                    description: 'The cluster answered with an empty list. Every cluster normally has at least one, so refresh to check again.',
+                }}
+            />
+        </>
     )
 }

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Bridge
+GenericName=Kubernetes Dashboard
+Comment=Local-first Kubernetes dashboard
+Exec=bridge-desktop
+Icon=bridge-desktop
+Terminal=false
+Categories=Development;
+Keywords=kubernetes;k8s;cluster;dashboard;
+StartupNotify=true
+StartupWMClass=bridge-desktop

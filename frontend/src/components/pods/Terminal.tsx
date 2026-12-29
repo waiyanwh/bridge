@@ -1,177 +1,206 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
-import { Terminal as XTerm } from 'xterm'
-import { FitAddon } from 'xterm-addon-fit'
-import 'xterm/css/xterm.css'
+import { useEffect, useRef, useState } from 'react'
+import { RotateCw } from 'lucide-react'
+import { Terminal as XTerm, type ITheme } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import { STREAM_CONTEXT_SWITCHED, getPodExecWebSocketUrl } from '@/api'
+import { ContainerPicker, useStreamContainer } from '@/components/logs'
+import { Button } from '@/components/ui/button'
+import { Kbd } from '@/components/ui/kbd'
+import { useCheckContext } from '@/context/ClusterContext'
+import { useTheme, type ResolvedTheme } from '@/context/ThemeContext'
+import { tokenToHex } from '@/lib/theme'
+import { cn } from '@/lib/utils'
 
 interface TerminalProps {
     namespace: string
     podName: string
-    container?: string
+    /** Container names of the pod. With more than one, a picker is shown. */
+    containers?: string[]
     command?: string
 }
 
-export function Terminal({ namespace, podName, container, command }: TerminalProps) {
-    const terminalRef = useRef<HTMLDivElement>(null)
-    const xtermRef = useRef<XTerm | null>(null)
-    const fitAddonRef = useRef<FitAddon | null>(null)
-    const wsRef = useRef<WebSocket | null>(null)
-    const [isConnected, setIsConnected] = useState(false)
-    const [error, setError] = useState<string | null>(null)
+type SessionState = 'connecting' | 'open' | 'closed' | 'switched' | 'error'
 
-    // Send resize message to backend
-    const sendResize = useCallback(() => {
-        if (wsRef.current?.readyState === WebSocket.OPEN && xtermRef.current) {
-            const { cols, rows } = xtermRef.current
-            wsRef.current.send(JSON.stringify({
-                type: 'resize',
-                cols,
-                rows,
-            }))
-        }
-    }, [])
+const NO_CONTAINERS: string[] = []
+
+// The sixteen ANSI colours a shell expects, tuned to stay readable on each theme's background.
+const ANSI: Record<ResolvedTheme, ITheme> = {
+    dark: {
+        black: '#32344a', red: '#f7768e', green: '#9ece6a', yellow: '#e0af68',
+        blue: '#7aa2f7', magenta: '#ad8ee6', cyan: '#449dab', white: '#9699b3',
+        brightBlack: '#565a7a', brightRed: '#ff7a93', brightGreen: '#b9f27c', brightYellow: '#ff9e64',
+        brightBlue: '#7da6ff', brightMagenta: '#bb9af7', brightCyan: '#0db9d7', brightWhite: '#c8cbe0',
+    },
+    light: {
+        black: '#1f2328', red: '#b3261e', green: '#1a7f37', yellow: '#8a5a00',
+        blue: '#0b57d0', magenta: '#8250df', cyan: '#0f6e84', white: '#6e7781',
+        brightBlack: '#57606a', brightRed: '#cf222e', brightGreen: '#2da44e', brightYellow: '#9a6700',
+        brightBlue: '#218bff', brightMagenta: '#a475f9', brightCyan: '#1b7c83', brightWhite: '#8c959f',
+    },
+}
+
+function terminalTheme(theme: ResolvedTheme): ITheme {
+    const background = tokenToHex('--background', theme === 'dark' ? '#0d1017' : '#f9fafb')
+    return {
+        ...ANSI[theme],
+        background,
+        foreground: tokenToHex('--foreground', theme === 'dark' ? '#eceef2' : '#12161f'),
+        cursor: tokenToHex('--primary', '#8b8df7'),
+        cursorAccent: background,
+        selectionBackground: tokenToHex('--accent', '#262a40'),
+    }
+}
+
+const stateText: Record<SessionState, { label: string; dot: string }> = {
+    connecting: { label: 'Connecting', dot: 'bg-status-warning' },
+    open: { label: 'Connected', dot: 'bg-status-success' },
+    closed: { label: 'Session ended', dot: 'bg-status-neutral' },
+    switched: { label: 'Cluster switched', dot: 'bg-status-neutral' },
+    error: { label: 'Disconnected', dot: 'bg-status-danger' },
+}
+
+/** An interactive shell in a pod's container. The session ends when this component unmounts. Key it by the pod. */
+export function Terminal({ namespace, podName, containers = NO_CONTAINERS, command }: TerminalProps) {
+    const hostRef = useRef<HTMLDivElement>(null)
+    const termRef = useRef<XTerm | null>(null)
+    const { resolvedTheme } = useTheme()
+    const [state, setState] = useState<SessionState>('connecting')
+    const [attempt, setAttempt] = useState(0)
+    const { container, shown, choose } = useStreamContainer(containers)
+    const checkContext = useCheckContext()
 
     useEffect(() => {
-        if (!terminalRef.current) return
+        const host = hostRef.current
+        if (!host) return
+        setState('connecting')
 
-        // Create terminal
-        const term = new XTerm({
-            cursorBlink: true,
-            fontSize: 14,
-            fontFamily: '"JetBrains Mono", "Fira Code", monospace',
-            theme: {
-                background: '#1a1b26',
-                foreground: '#a9b1d6',
-                cursor: '#c0caf5',
-                cursorAccent: '#1a1b26',
-                selectionBackground: '#33467c',
-                black: '#32344a',
-                red: '#f7768e',
-                green: '#9ece6a',
-                yellow: '#e0af68',
-                blue: '#7aa2f7',
-                magenta: '#ad8ee6',
-                cyan: '#449dab',
-                white: '#787c99',
-                brightBlack: '#444b6a',
-                brightRed: '#ff7a93',
-                brightGreen: '#b9f27c',
-                brightYellow: '#ff9e64',
-                brightBlue: '#7da6ff',
-                brightMagenta: '#bb9af7',
-                brightCyan: '#0db9d7',
-                brightWhite: '#acb0d0',
-            },
-        })
+        let stop = () => {}
+        // Started on the next tick, so a mount that is undone straight away (React's development
+        // double-mount, or a sheet closed as it opens) never opens a session at all.
+        const starting = window.setTimeout(() => {
+            const term = new XTerm({
+                cursorBlink: true,
+                fontSize: 13,
+                lineHeight: 1.2,
+                fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
+                theme: terminalTheme(document.documentElement.classList.contains('dark') ? 'dark' : 'light'),
+            })
+            const fit = new FitAddon()
+            term.loadAddon(fit)
+            term.open(host)
+            termRef.current = term
 
-        const fitAddon = new FitAddon()
-        term.loadAddon(fitAddon)
-        term.open(terminalRef.current)
-        fitAddon.fit()
+            const socket = new WebSocket(getPodExecWebSocketUrl(namespace, podName, container, command))
+            socket.binaryType = 'arraybuffer'
+            let active = true
 
-        xtermRef.current = term
-        fitAddonRef.current = fitAddon
-
-        // Connect WebSocket - don't pass command to let backend use bash
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const host = window.location.host
-        let wsUrl = `${protocol}//${host}/api/v1/exec?namespace=${encodeURIComponent(namespace)}&pod=${encodeURIComponent(podName)}`
-        if (container) {
-            wsUrl += `&container=${encodeURIComponent(container)}`
-        }
-        if (command) {
-            wsUrl += `&command=${encodeURIComponent(command)}`
-        }
-
-        const ws = new WebSocket(wsUrl)
-        wsRef.current = ws
-
-        ws.binaryType = 'arraybuffer'
-
-        ws.onopen = () => {
-            setIsConnected(true)
-            setError(null)
-            term.focus()
-            // Send initial size
-            sendResize()
-        }
-
-        ws.onmessage = (event) => {
-            if (event.data instanceof ArrayBuffer) {
-                const text = new TextDecoder().decode(event.data)
-                term.write(text)
-            } else {
-                term.write(event.data)
+            const fitToHost = () => {
+                // Fitting a hidden terminal (zero size) would shrink it to nothing.
+                if (host.clientWidth === 0 || host.clientHeight === 0) return
+                fit.fit()
+                if (socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
+                }
             }
-        }
 
-        ws.onerror = () => {
-            setError('WebSocket connection failed')
-            setIsConnected(false)
-        }
-
-        ws.onclose = () => {
-            setIsConnected(false)
-            term.write('\r\n\x1b[33mConnection closed\x1b[0m\r\n')
-        }
-
-        // Send input to WebSocket
-        term.onData((data) => {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(data)
+            const decoder = new TextDecoder()
+            socket.onopen = () => {
+                if (!active) return
+                setState('open')
+                fitToHost()
+                term.focus()
             }
-        })
+            socket.onmessage = (event) => {
+                if (!active) return
+                term.write(event.data instanceof ArrayBuffer ? decoder.decode(event.data, { stream: true }) : String(event.data))
+            }
+            socket.onerror = () => {
+                if (active) setState('error')
+            }
+            socket.onclose = (event) => {
+                if (!active) return
+                if (event.code === STREAM_CONTEXT_SWITCHED) {
+                    setState('switched')
+                    checkContext()
+                    return
+                }
+                setState((current) => (current === 'error' ? current : 'closed'))
+            }
 
-        // Handle resize
-        const handleResize = () => {
-            fitAddon.fit()
-            sendResize()
-        }
+            const input = term.onData((data) => {
+                if (socket.readyState === WebSocket.OPEN) socket.send(data)
+            })
 
-        window.addEventListener('resize', handleResize)
+            // One observer covers window resizes, the sheet being maximised and the tab becoming visible.
+            let frame = 0
+            const observer = new ResizeObserver(() => {
+                cancelAnimationFrame(frame)
+                frame = requestAnimationFrame(fitToHost)
+            })
+            observer.observe(host)
+            fitToHost()
 
-        // Resize observer for container size changes
-        const resizeObserver = new ResizeObserver(() => {
-            fitAddon.fit()
-            sendResize()
-        })
-        resizeObserver.observe(terminalRef.current)
+            stop = () => {
+                active = false
+                cancelAnimationFrame(frame)
+                observer.disconnect()
+                input.dispose()
+                socket.close()
+                term.dispose()
+                termRef.current = null
+            }
+        }, 0)
 
         return () => {
-            window.removeEventListener('resize', handleResize)
-            resizeObserver.disconnect()
-            ws.close()
-            term.dispose()
+            window.clearTimeout(starting)
+            stop()
         }
-    }, [namespace, podName, container, command, sendResize])
+    }, [namespace, podName, container, command, attempt, checkContext])
+
+    useEffect(() => {
+        // Follow the app theme without restarting the session.
+        if (termRef.current) termRef.current.options.theme = terminalTheme(resolvedTheme)
+    }, [resolvedTheme])
+
+    const { label, dot } = stateText[state]
+    const ended = state === 'closed' || state === 'error'
 
     return (
-        <div className="flex h-full flex-col">
-            {/* Status bar */}
-            <div className="flex items-center justify-between border-b border-border bg-card px-3 py-1.5">
-                <div className="flex items-center gap-2">
-                    <div className={`h-2 w-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
-                    <span className="font-mono text-xs text-muted-foreground">
-                        {isConnected ? 'Connected' : 'Disconnected'}
-                    </span>
-                </div>
-                <span className="font-mono text-xs text-muted-foreground">
-                    {container || 'default'} • {command || 'bash'}
+        <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b px-3 py-2">
+                <span className="flex min-w-[7.5rem] items-center gap-2 text-xs text-muted-foreground" role="status">
+                    <span className={cn('h-2 w-2 shrink-0 rounded-full', dot)} aria-hidden="true" />
+                    {label}
                 </span>
+                <ContainerPicker containers={containers} value={shown ?? ''} onChange={choose} />
+                {ended ? null : (
+                    // Escape and Tab belong to the shell while it has focus, so the way out is said here.
+                    <span className="ml-auto hidden text-xs text-muted-foreground sm:inline">
+                        Esc goes to the shell. Press <Kbd>Shift</Kbd> <Kbd>Esc</Kbd> to leave the terminal.
+                    </span>
+                )}
+                {ended ? (
+                    <Button variant="outline" size="sm" className="ml-auto h-8" onClick={() => setAttempt((value) => value + 1)}>
+                        <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        Reconnect
+                    </Button>
+                ) : null}
             </div>
-
-            {/* Terminal container */}
-            <div
-                ref={terminalRef}
-                className="flex-1 bg-card p-2"
-                style={{ minHeight: '300px' }}
-            />
-
-            {/* Error message */}
-            {error && (
-                <div className="border-t border-red-500/50 bg-red-500/10 px-3 py-2 text-xs text-red-400">
-                    {error}
-                </div>
-            )}
+            {state === 'error' ? (
+                <p role="alert" className="shrink-0 border-b bg-muted/40 px-3 py-2 text-xs text-status-danger">
+                    Couldn't open a shell in this container. It may not be running, may have no shell installed, or you may not be allowed to exec into it.
+                </p>
+            ) : null}
+            {state === 'switched' ? (
+                // No way to reconnect: the new cluster does not have this pod.
+                <p role="status" className="shrink-0 border-b bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                    The cluster was switched. Bridge is now connected to another one, so this session has ended.
+                </p>
+            ) : null}
+            <div className="min-h-0 flex-1 bg-background p-2">
+                <div ref={hostRef} className="h-full min-h-[18rem] w-full" />
+            </div>
         </div>
     )
 }

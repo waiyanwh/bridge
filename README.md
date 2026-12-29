@@ -106,6 +106,30 @@ Open **http://localhost:8080** in your browser.
 
 > **Note:** Bridge uses your local `~/.kube/config` to connect to clusters. Make sure you have a valid kubeconfig.
 
+Bridge listens on `127.0.0.1` only. It acts with your own cluster and AWS credentials and has no user accounts, so it is not meant to be reached from other machines. See **Configuration** below before changing that.
+
+### Desktop app
+
+The same Bridge in its own window, without a terminal or a browser tab. Each release also carries:
+
+| Platform | Download |
+|----------|----------|
+| macOS (Apple Silicon and Intel) | `Bridge-<version>-macos-universal.dmg` |
+| Windows (installer, x64 and ARM64) | `Bridge-<version>-windows-setup.exe` |
+| Windows (portable) | `Bridge-<version>-windows-amd64.exe`, `Bridge-<version>-windows-arm64.exe` |
+| Debian / Ubuntu | `bridge-desktop_*.deb` |
+| Fedora / RHEL | `bridge-desktop-*.rpm` |
+| Other Linux | `bridge-desktop-<version>-linux-<arch>.tar.gz` (unpack, run `./install.sh`) |
+
+What to know:
+
+- **Same clusters as your terminal.** On macOS and Linux the app reads the environment of your login shell when it starts, so `KUBECONFIG`, `PATH` and AWS settings match what `kubectl` sees.
+- **Private to you.** The app serves itself on a loopback port and gives its own window a random session token; another browser or process on the machine cannot use it.
+- **Windows** needs the WebView2 runtime, which Windows 11 includes; the installer adds it when it is missing.
+- **Linux** needs GTK 4 and WebKitGTK 6.0 (`libgtk-4-1`, `libwebkitgtk-6.0-4`); the packages declare them.
+- **Unsigned builds.** Unless a release was signed with a Developer ID, macOS asks for confirmation the first time (right-click the app, then Open) and Windows SmartScreen shows "More info → Run anyway".
+- **Logs.** Start the app's executable from a terminal to see the server log.
+
 ---
 
 ## 🔗 AWS SSO Setup
@@ -151,8 +175,8 @@ kubectl get pods  # ✅ Uses Bridge's native EKS token
 
 ### Prerequisites
 
-- Go 1.21+
-- Node.js 18+
+- Go 1.24+ (the desktop app in `backend/desktop` needs Go 1.26+)
+- Node.js 20+
 - npm
 
 ### Development
@@ -163,14 +187,29 @@ git clone https://github.com/yourusername/bridge.git
 cd bridge
 
 # Start frontend dev server (Terminal 1)
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 
 # Start backend (Terminal 2)
-cd backend && go run .
+./backend/dev.sh
 ```
 
 Frontend runs on `http://localhost:3000` with hot reload.
-Backend API runs on `http://localhost:8080`.
+Backend API runs on `http://localhost:8080`; `backend/dev.sh` allows the dev server's origin for you.
+
+To work on the interface without a cluster, run the mock API instead of the backend. It serves realistic fixtures (long names, failing pods, empty namespaces) and never touches a cluster:
+
+```bash
+cd frontend
+PORT=18090 npm run mock                                       # Terminal 2
+echo 'BRIDGE_API_URL=http://127.0.0.1:18090' > .env.local     # point the dev server at it
+```
+
+Checks:
+
+```bash
+cd frontend && npm run lint && npm test && npm run build
+cd backend && go test ./internal/...
+```
 
 ### Production Build
 
@@ -184,14 +223,43 @@ make release
 ls -la bin/
 ```
 
+### Desktop App Build
+
+The desktop app lives in `backend/desktop`, a Go module of its own built on [Wails](https://wails.io) v3. It embeds the same web application and runs the same server in-process.
+
+```bash
+make desktop            # the app for the machine you are on
+make desktop-macos      # Bridge.app (universal) + .dmg          (needs macOS)
+make desktop-windows    # .exe for x64 and ARM64; installer when makensis is installed (any host)
+make desktop-linux      # .deb, .rpm, .tar.gz (on Linux; elsewhere it builds inside Docker)
+make desktop-test       # unit tests of the desktop shell
+ls -la bin/desktop/
+```
+
+Set `MACOS_SIGN_IDENTITY` to a Developer ID to sign the macOS build for distribution; without it the app is signed ad hoc. Tagging `v*` builds and publishes all of the above through `.github/workflows/release.yml`.
+
 ---
 
 ## 🎛️ Configuration
 
-| Environment Variable | Default | Description |
-|---------------------|---------|-------------|
-| `PORT` | `8080` | HTTP server port |
-| `KUBECONFIG` | `~/.kube/config` | Path to kubeconfig file |
+| Environment Variable | Flag | Default | Description |
+|---------------------|------|---------|-------------|
+| `PORT` | `-port` | `8080` | HTTP server port |
+| `BRIDGE_HOST` | `-host` | `127.0.0.1` | Address to listen on |
+| `BRIDGE_AUTH` | `-auth` | off | `1` requires a session: Bridge prints a one-time sign-in link at startup |
+| `BRIDGE_ALLOWED_ORIGINS` | `-allowed-origins` | none | Extra origins (comma-separated) allowed to change data and open streams |
+| `BRIDGE_ALLOWED_HOSTS` | `-allowed-hosts` | none | Extra host names (comma-separated) Bridge answers to |
+| `KUBECONFIG` | | `~/.kube/config` | Path to the kubeconfig file, or several paths separated as for `kubectl` (`:`, on Windows `;`), which are merged |
+
+Bridge can reveal secrets, open shells in pods and change workloads with your credentials. Its defaults keep that on your machine:
+
+- It listens on loopback only and answers only to `localhost` / `127.0.0.1` host names, which blocks DNS-rebinding attacks.
+- Requests that change anything, and log/terminal streams, must come from Bridge's own page; other websites open in your browser cannot drive it.
+- Secret values are only sent when you use Reveal; Secrets cannot be opened in the YAML editor.
+- A YAML edit is refused when the object changed after you opened it, instead of overwriting the other change.
+- Every cluster request names the context it was made for. If the active context changed in the meantime (another tab, another window), the request is refused instead of running against the wrong cluster. Open log and terminal streams are closed on a context switch.
+
+Listening on another address (`-host 0.0.0.0`) exposes all of this to the network. Bridge warns when you do it; use `-auth` at the very least, and put it behind TLS. On such an address Bridge answers to `localhost` and IP addresses only: to open it by a host name, list the name in `-allowed-hosts`.
 
 ### Data Directories
 
@@ -200,6 +268,7 @@ ls -la bin/
 | `~/.bridge/tokens/` | SSO access tokens |
 | `~/.bridge/sessions/` | SSO session metadata |
 | `~/.bridge/context-mappings.json` | Context → AWS role mappings |
+| `~/.bridge/desktop/window.json` | Desktop app window size and position |
 
 ---
 
@@ -310,6 +379,7 @@ All state lives in Kubernetes — Bridge itself is completely stateless.
 | Backend | Go, Gin, client-go, aws-sdk-go-v2 |
 | Frontend | React 18, TypeScript, Vite |
 | Styling | Tailwind CSS, shadcn/ui |
+| Desktop app | Wails v3 (system webview) |
 | State | TanStack Query, Zustand |
 | Visualization | ReactFlow, Dagre |
 

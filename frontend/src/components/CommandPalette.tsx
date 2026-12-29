@@ -1,193 +1,203 @@
-import * as React from 'react'
-import { useEffect, useCallback, useRef } from 'react'
-import { useNavigate, useLocation } from 'react-router-dom'
-import { Command as CommandPrimitive } from 'cmdk'
-import { Search, Box, Server, Layers, Settings, X, HardDrive, FileText, Lock, Database, Network, Circle } from 'lucide-react'
+import { Fragment, useEffect, useState } from 'react'
+import { Check, FolderTree, Server, type LucideIcon } from 'lucide-react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import {
+    CommandDialog,
+    CommandEmpty,
+    CommandGroup,
+    CommandInput,
+    CommandItem,
+    CommandList,
+    CommandSeparator,
+    CommandShortcut,
+} from '@/components/ui/command'
+import { Kbd } from '@/components/ui/kbd'
+import { toast } from '@/components/ui/toast'
+import { rankGroups, type PaletteEntry } from '@/components/layout/paletteSearch'
+import { useCluster } from '@/context/ClusterContext'
+import { ALL_NAMESPACES, useActiveNamespace, useNamespaces, useSwitchContext } from '@/hooks'
+import { describeContext } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { useNamespaces } from '@/hooks'
-import { useNamespaceStore } from '@/store'
+import { appRoutes, matchRoute } from '@/routes'
 
 interface CommandPaletteProps {
     open: boolean
     onOpenChange: (open: boolean) => void
 }
 
-interface CommandItem {
-    id: string
-    label: string
-    icon: React.ElementType
-    path: string
-    keywords?: string[]
+interface Entry extends PaletteEntry {
+    key: string
+    /** Unique text cmdk identifies and matches the row by. */
+    value: string
+    icon: LucideIcon
+    /** Second line under the label. */
+    detail?: string
+    mono?: boolean
+    /** Full name, shown on hover because the label can be cut off. */
+    title?: string
+    isSelected?: boolean
+    note?: string
+    onSelect: () => void
 }
 
-const navigationItems: CommandItem[] = [
-    { id: 'pods', label: 'Pods', icon: Box, path: '/pods', keywords: ['workloads', 'containers'] },
-    { id: 'deployments', label: 'Deployments', icon: Server, path: '/deployments', keywords: ['workloads', 'replicas'] },
-    { id: 'services', label: 'Services', icon: Layers, path: '/services', keywords: ['networking', 'load balancer'] },
-    { id: 'nodes', label: 'Nodes', icon: HardDrive, path: '/nodes', keywords: ['cluster', 'machines', 'servers'] },
-    { id: 'configmaps', label: 'ConfigMaps', icon: FileText, path: '/configmaps', keywords: ['config', 'configuration', 'env'] },
-    { id: 'secrets', label: 'Secrets', icon: Lock, path: '/secrets', keywords: ['credentials', 'passwords', 'keys'] },
-    { id: 'pvcs', label: 'PVCs', icon: Database, path: '/pvcs', keywords: ['storage', 'volumes', 'persistent'] },
-    { id: 'ingresses', label: 'Ingresses', icon: Network, path: '/ingresses', keywords: ['routes', 'hosts', 'networking'] },
-    { id: 'settings', label: 'Settings', icon: Settings, path: '/settings', keywords: ['preferences'] },
-]
+interface EntryGroup {
+    heading: string
+    entries: Entry[]
+}
 
+/** Jump to any page, namespace or cluster from the keyboard. Opens with ⌘K, Ctrl+K or `/`. */
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
-    const [search, setSearch] = React.useState('')
-    const inputRef = useRef<HTMLInputElement>(null)
-    const navigate = useNavigate()
-    const location = useLocation()
-
-    // Data for namespaces
-    const { data: nsData } = useNamespaces()
-    const { setNamespace } = useNamespaceStore()
-
-    // Focus input when palette opens
     useEffect(() => {
-        if (open) {
-            const timer = setTimeout(() => {
-                inputRef.current?.focus()
-            }, 50)
-            return () => clearTimeout(timer)
-        }
-    }, [open])
+        const handleShortcut = (event: KeyboardEvent) => {
+            const target = event.target as HTMLElement | null
+            const isTyping = Boolean(target?.closest('input, textarea, select, [contenteditable="true"], .monaco-editor, .xterm'))
+            const commandShortcut = event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey) && !event.altKey
+            const searchShortcut = event.key === '/' && !isTyping && !event.metaKey && !event.ctrlKey && !event.altKey
+            // Ctrl+K clears to end of line in a shell; leave it alone inside the terminal.
+            if (commandShortcut && target?.closest('.xterm')) return
 
-    // Handle keyboard shortcut
-    useEffect(() => {
-        const down = (e: KeyboardEvent) => {
-            if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault()
+            if (commandShortcut || searchShortcut) {
+                event.preventDefault()
                 onOpenChange(!open)
             }
-            if (e.key === 'Escape') {
-                onOpenChange(false)
-            }
         }
 
-        document.addEventListener('keydown', down)
-        return () => document.removeEventListener('keydown', down)
-    }, [open, onOpenChange])
-
-    const handleSelect = useCallback((path: string) => {
-        onOpenChange(false)
-        setSearch('')
-        navigate(path)
-    }, [onOpenChange, navigate])
-
-    const handleNamespaceSelect = useCallback((ns: string) => {
-        onOpenChange(false)
-        setSearch('')
-        setNamespace(ns)
-        navigate(`/namespaces/${ns}`)
-    }, [onOpenChange, setNamespace, navigate])
-
-    if (!open) return null
+        document.addEventListener('keydown', handleShortcut)
+        return () => document.removeEventListener('keydown', handleShortcut)
+    }, [onOpenChange, open])
 
     return (
-        <div className="fixed inset-0 z-50">
-            {/* Backdrop */}
-            <div
-                className="fixed inset-0 bg-black/50 backdrop-blur-sm"
-                onClick={() => onOpenChange(false)}
-            />
-
-            {/* Command palette */}
-            <div className="fixed left-1/2 top-[20%] w-full max-w-lg -translate-x-1/2">
-                <CommandPrimitive
-                    className="rounded-lg border border-border bg-background shadow-2xl"
-                    loop
-                >
-                    {/* Search input */}
-                    <div className="flex items-center border-b border-border px-3">
-                        <Search className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" />
-                        <CommandPrimitive.Input
-                            ref={inputRef}
-                            value={search}
-                            onValueChange={setSearch}
-                            placeholder="Type a command or search..."
-                            className="flex h-12 w-full bg-transparent py-3 text-sm outline-none placeholder:text-muted-foreground"
-                            autoFocus
-                        />
-                        <button
-                            onClick={() => onOpenChange(false)}
-                            className="ml-2 rounded p-1 hover:bg-muted"
-                        >
-                            <X className="h-4 w-4 text-muted-foreground" />
-                        </button>
-                    </div>
-
-                    {/* Command list */}
-                    <CommandPrimitive.List className="max-h-[300px] overflow-y-auto p-2">
-                        <CommandPrimitive.Empty className="py-6 text-center text-sm text-muted-foreground">
-                            No results found.
-                        </CommandPrimitive.Empty>
-
-                        <CommandPrimitive.Group heading="Navigation" className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
-                            {navigationItems.map((item) => (
-                                <CommandPrimitive.Item
-                                    key={item.id}
-                                    value={`${item.label} ${item.keywords?.join(' ') || ''}`}
-                                    onSelect={() => handleSelect(item.path)}
-                                    className={cn(
-                                        'relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none',
-                                        'data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground',
-                                        'hover:bg-accent hover:text-accent-foreground',
-                                        location.pathname === item.path && 'bg-muted'
-                                    )}
-                                >
-                                    <item.icon className="h-4 w-4" />
-                                    <span>{item.label}</span>
-                                    {location.pathname === item.path && (
-                                        <span className="ml-auto text-xs text-muted-foreground">
-                                            Current
-                                        </span>
-                                    )}
-                                </CommandPrimitive.Item>
-                            ))}
-                        </CommandPrimitive.Group>
-
-                        {nsData && nsData.namespaces.length > 0 && (
-                            <>
-                                <CommandPrimitive.Separator className="my-1 h-px bg-border" />
-                                <CommandPrimitive.Group heading="Switch Namespace" className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
-                                    {nsData.namespaces.map((ns) => (
-                                        <CommandPrimitive.Item
-                                            key={ns}
-                                            value={`namespace ${ns}`}
-                                            onSelect={() => handleNamespaceSelect(ns)}
-                                            className={cn(
-                                                'relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 text-sm outline-none',
-                                                'data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground',
-                                                'hover:bg-accent hover:text-accent-foreground'
-                                            )}
-                                        >
-                                            <Circle className="h-3 w-3" />
-                                            <span>{ns}</span>
-                                        </CommandPrimitive.Item>
-                                    ))}
-                                </CommandPrimitive.Group>
-                            </>
-                        )}
-                    </CommandPrimitive.List>
-
-                    {/* Footer */}
-                    <div className="flex items-center justify-between border-t border-border px-3 py-2 text-xs text-muted-foreground">
-                        <div className="flex items-center gap-2">
-                            <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">↑↓</kbd>
-                            <span>Navigate</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">↵</kbd>
-                            <span>Select</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Esc</kbd>
-                            <span>Close</span>
-                        </div>
-                    </div>
-                </CommandPrimitive>
-            </div>
-        </div>
+        <CommandDialog open={open} onOpenChange={onOpenChange}>
+            {/* Mounted only while open, so the search starts empty each time and nothing is fetched for a closed palette. */}
+            <PaletteContent onClose={() => onOpenChange(false)} />
+        </CommandDialog>
     )
 }
 
+function PaletteContent({ onClose }: { onClose: () => void }) {
+    const [search, setSearch] = useState('')
+    const navigate = useNavigate()
+    const { pathname } = useLocation()
+    const { context, contexts } = useCluster()
+    const { namespace, setNamespace } = useActiveNamespace()
+    const namespacesQuery = useNamespaces()
+    const switchContext = useSwitchContext()
+
+    const selectRoute = (path: string) => {
+        onClose()
+        navigate(path)
+    }
+
+    const selectNamespace = (next: string) => {
+        setNamespace(next)
+        onClose()
+        // A namespace only matters on pages that list namespaced resources; go to one if we are elsewhere.
+        if (matchRoute(pathname)?.scope !== 'namespaced') navigate('/pods')
+    }
+
+    const selectContext = (name: string) => {
+        onClose()
+        switchContext.mutate(name, {
+            onError: (error) => toast.error("Couldn't switch cluster", { description: error.message }),
+        })
+    }
+
+    const groups: EntryGroup[] = []
+    for (const route of appRoutes) {
+        let group = groups.find((candidate) => candidate.heading === route.category)
+        if (!group) groups.push(group = { heading: route.category, entries: [] })
+        group.entries.push({
+            key: route.path,
+            value: `${route.label} ${route.description} ${route.keywords.join(' ')}`,
+            label: route.label,
+            text: `${route.description} ${route.keywords.join(' ')}`,
+            icon: route.icon,
+            detail: route.description,
+            note: pathname === route.path ? 'Current page' : undefined,
+            onSelect: () => selectRoute(route.path),
+        })
+    }
+    if (context) {
+        groups.push({
+            heading: 'Switch namespace',
+            entries: [
+                {
+                    key: 'all',
+                    value: 'namespace all namespaces',
+                    label: 'All namespaces',
+                    icon: FolderTree,
+                    isSelected: namespace === ALL_NAMESPACES,
+                    onSelect: () => selectNamespace(ALL_NAMESPACES),
+                },
+                ...(namespacesQuery.data?.namespaces ?? []).map((name): Entry => ({
+                    key: name,
+                    value: `namespace ${name}`,
+                    label: name,
+                    text: 'namespace',
+                    icon: FolderTree,
+                    mono: true,
+                    title: name,
+                    isSelected: namespace === name,
+                    onSelect: () => selectNamespace(name),
+                })),
+            ],
+        })
+    }
+    const otherContexts = contexts.filter((entry) => entry.name !== context)
+    if (otherContexts.length > 0) {
+        groups.push({
+            heading: 'Switch cluster',
+            entries: otherContexts.map((entry) => {
+                const { title, detail } = describeContext(entry.name, entry.cluster)
+                return {
+                    key: entry.name,
+                    value: `cluster context ${entry.name} ${entry.cluster}`,
+                    label: title,
+                    text: `cluster context ${entry.name} ${entry.cluster}`,
+                    icon: Server,
+                    detail,
+                    title: entry.name,
+                    onSelect: () => selectContext(entry.name),
+                }
+            }),
+        })
+    }
+
+    return (
+        <>
+            <CommandInput
+                value={search}
+                onValueChange={setSearch}
+                placeholder="Search pages, namespaces and clusters…"
+                aria-label="Search pages, namespaces and clusters"
+                spellCheck={false}
+            />
+            <CommandList className="max-h-[min(60dvh,30rem)]">
+                <CommandEmpty>Nothing matches “{search.trim()}”.</CommandEmpty>
+                {rankGroups(groups, search).map(({ heading, entries }, index) => (
+                    <Fragment key={heading}>
+                        {index > 0 ? <CommandSeparator /> : null}
+                        <CommandGroup heading={heading}>
+                            {entries.map((entry) => (
+                                <CommandItem key={entry.key} value={entry.value} onSelect={entry.onSelect} className="gap-3" title={entry.title}>
+                                    <entry.icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                                    <span className="min-w-0 flex-1">
+                                        <span className={cn('block truncate', entry.mono ? 'font-mono text-[0.8125rem]' : 'font-medium')}>{entry.label}</span>
+                                        {entry.detail ? <span className="block truncate text-xs text-muted-foreground">{entry.detail}</span> : null}
+                                    </span>
+                                    {entry.note ? <CommandShortcut className="shrink-0 tracking-normal">{entry.note}</CommandShortcut> : null}
+                                    {entry.isSelected ? <Check className="h-4 w-4 shrink-0 text-primary" aria-label="Selected" /> : null}
+                                </CommandItem>
+                            ))}
+                        </CommandGroup>
+                    </Fragment>
+                ))}
+            </CommandList>
+            <div className="hidden items-center gap-4 border-t px-3 py-2 text-xs text-muted-foreground sm:flex" aria-hidden="true">
+                <span className="inline-flex items-center gap-1.5"><Kbd>↑</Kbd><Kbd>↓</Kbd> Move</span>
+                <span className="inline-flex items-center gap-1.5"><Kbd>↵</Kbd> Open</span>
+                <span className="ml-auto inline-flex items-center gap-1.5"><Kbd>Esc</Kbd> Close</span>
+            </div>
+        </>
+    )
+}

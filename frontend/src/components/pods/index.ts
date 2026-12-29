@@ -1,3 +1,2 @@
-export { LogViewer } from './LogViewer'
 export { PodDetailSheet } from './PodDetailSheet'
-export { Terminal } from './Terminal'
+export { POD_NOUN, podColumns, podColumnsAllNamespaces, podKey, podRowLabel, podSearchText } from './podColumns'

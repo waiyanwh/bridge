@@ -1,3 +1,6 @@
 export { Layout } from './Layout'
 export { Sidebar } from './Sidebar'
-export { Header } from './Header'
+export { TopBar } from './TopBar'
+export { NamespacePicker } from './NamespacePicker'
+export { ClusterBoundary, PageSkeleton } from './ClusterBoundary'
+export { RouteErrorBoundary } from './RouteErrorBoundary'

@@ -70,7 +70,7 @@ func (h *ContextHandler) SwitchContext(c *gin.Context) {
 
 	manager := h.k8sService.GetManager()
 
-	if err := manager.SwitchContext(req.ContextName); err != nil {
+	if err := manager.SwitchContext(c.Request.Context(), req.ContextName); err != nil {
 		c.JSON(http.StatusBadRequest, ErrorResponse{
 			Error:   "SWITCH_FAILED",
 			Message: err.Error(),

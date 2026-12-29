@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useMemo, useState } from 'react'
 import { getPodLogsWebSocketUrl } from '@/api'
+import { useLogStream, type StreamStatus } from './useLogStream'
 
 interface UsePodLogsOptions {
     namespace: string
@@ -8,63 +9,54 @@ interface UsePodLogsOptions {
     enabled?: boolean
 }
 
-interface UsePodLogsResult {
+export interface UsePodLogsResult {
     logs: string[]
+    /** Lines dropped from the front of `logs`; `offset + index` is a stable key. */
+    offset: number
+    status: StreamStatus
     isConnected: boolean
+    /** Message for the user when the stream failed, otherwise null. */
     error: string | null
     clearLogs: () => void
+    reconnect: () => void
 }
 
-export function usePodLogs({
-    namespace,
-    podName,
-    container,
-    enabled = true,
-}: UsePodLogsOptions): UsePodLogsResult {
-    const [logs, setLogs] = useState<string[]>([])
-    const [isConnected, setIsConnected] = useState(false)
-    const [error, setError] = useState<string | null>(null)
-    const wsRef = useRef<WebSocket | null>(null)
+const SERVER_ERROR_PREFIX = 'ERROR: '
 
-    const clearLogs = useCallback(() => {
-        setLogs([])
-    }, [])
+export function usePodLogs({ namespace, podName, container, enabled = true }: UsePodLogsOptions): UsePodLogsResult {
+    const [serverError, setServerError] = useState<{ url: string; message: string } | null>(null)
 
-    useEffect(() => {
-        if (!enabled || !namespace || !podName) {
-            return
-        }
+    const url = useMemo(
+        () => (enabled && namespace && podName ? getPodLogsWebSocketUrl(namespace, podName, container) : null),
+        [enabled, namespace, podName, container],
+    )
 
-        const url = getPodLogsWebSocketUrl(namespace, podName, container)
-        const ws = new WebSocket(url)
-        wsRef.current = ws
-
-        ws.onopen = () => {
-            setIsConnected(true)
-            setError(null)
-        }
-
-        ws.onmessage = (event) => {
-            const line = event.data as string
-            setLogs((prev) => [...prev, line])
-        }
-
-        ws.onerror = () => {
-            setError('WebSocket connection failed')
-            setIsConnected(false)
-        }
-
-        ws.onclose = () => {
-            setIsConnected(false)
-        }
-
-        return () => {
-            if (wsRef.current) {
-                wsRef.current.close()
-                wsRef.current = null
+    const stream = useLogStream<string>({
+        url,
+        parse: (data) => {
+            // The backend reports a failed stream as a single prefixed text frame, then closes.
+            if (data.startsWith(SERVER_ERROR_PREFIX) && url) {
+                setServerError({ url, message: data.slice(SERVER_ERROR_PREFIX.length) })
+                return []
             }
-        }
-    }, [namespace, podName, container, enabled])
+            return [data]
+        },
+    })
 
-    return { logs, isConnected, error, clearLogs }
+    let error: string | null = null
+    if (serverError && serverError.url === url) error = serverError.message
+    else if (stream.status === 'error') error = "Couldn't connect to the log stream."
+
+    return {
+        logs: stream.lines,
+        offset: stream.offset,
+        status: stream.status,
+        isConnected: stream.status === 'open',
+        error,
+        clearLogs: stream.clear,
+        reconnect: () => {
+            setServerError(null)
+            stream.reconnect()
+        },
+    }
 }

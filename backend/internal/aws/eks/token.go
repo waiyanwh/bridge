@@ -362,12 +362,15 @@ func GenerateTokenForContext(ctx context.Context, accessKeyID, secretAccessKey, 
 	return token.Token, token.ExpiresAt, nil
 }
 
-// ExtractClusterNameFromARN extracts the cluster name from an EKS cluster ARN
-// ARN format: arn:aws:eks:region:account:cluster/cluster-name
+// ExtractClusterNameFromARN extracts the cluster name from an EKS cluster ARN:
+// arn:<partition>:eks:<region>:<account>:cluster/<name>, where the partition is
+// aws, aws-cn, aws-us-gov, ...
 func ExtractClusterNameFromARN(arn string) (string, error) {
-	parts := strings.Split(arn, "/")
-	if len(parts) < 2 {
-		return "", fmt.Errorf("invalid EKS cluster ARN format")
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) == 6 && parts[0] == "arn" && parts[2] == "eks" {
+		if name, found := strings.CutPrefix(parts[5], "cluster/"); found && name != "" {
+			return name, nil
+		}
 	}
-	return parts[len(parts)-1], nil
+	return "", fmt.Errorf("invalid EKS cluster ARN format")
 }

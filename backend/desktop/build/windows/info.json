@@ -1,0 +1,17 @@
+{
+	"fixed": {
+		"file_version": "__NUMERIC_VERSION__",
+		"product_version": "__NUMERIC_VERSION__"
+	},
+	"info": {
+		"0409": {
+			"FileVersion": "__NUMERIC_VERSION__",
+			"ProductVersion": "__VERSION__",
+			"CompanyName": "Bridge",
+			"FileDescription": "Bridge",
+			"LegalCopyright": "Bridge contributors",
+			"ProductName": "Bridge",
+			"Comments": "Local-first Kubernetes dashboard"
+		}
+	}
+}

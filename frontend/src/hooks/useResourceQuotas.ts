@@ -1,10 +1,10 @@
-import { useQuery } from '@tanstack/react-query'
 import { fetchResourceQuotas, type ResourceQuotasResponse } from '@/api'
+import { useClusterQuery } from './useClusterQuery'
 
 export function useResourceQuotas(namespace: string) {
-    return useQuery<ResourceQuotasResponse, Error>({
+    return useClusterQuery<ResourceQuotasResponse>({
         queryKey: ['resourcequotas', namespace],
-        queryFn: () => fetchResourceQuotas(namespace),
-        enabled: !!namespace,
+        queryFn: (signal) => fetchResourceQuotas(namespace, signal),
+        enabled: Boolean(namespace),
     })
 }

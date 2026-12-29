@@ -1,58 +1,49 @@
-const API_BASE = '/api/v1'
+import { request, seg } from './client'
 
-// Fetch YAML for a resource
-export async function fetchResourceYAML(
+export interface ResourceYAML {
+    yaml: string
+    resourceType: string
+    name: string
+    namespace: string
+}
+
+/** The route always has a namespace segment; cluster-scoped kinds (nodes, cluster roles, …) put `_` there. */
+function namespaceSegment(namespace: string): string {
+    return seg(namespace || '_')
+}
+
+function crdQuery(group?: string, version?: string) {
+    // The backend needs both to resolve a custom resource; core kinds use neither.
+    return group && version ? { group, version } : undefined
+}
+
+export function fetchResourceYAML(
     resourceType: string,
     namespace: string,
     name: string,
     group?: string,
-    version?: string
-): Promise<{ yaml: string; resourceType: string; name: string; namespace: string }> {
-    let url = `${API_BASE}/yaml/${encodeURIComponent(resourceType)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`
-
-    // Add CRD group/version as query params if provided
-    if (group && version) {
-        url += `?group=${encodeURIComponent(group)}&version=${encodeURIComponent(version)}`
-    }
-
-    const response = await fetch(url)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch resource YAML')
-    }
-
-    return response.json()
+    version?: string,
+    signal?: AbortSignal,
+): Promise<ResourceYAML> {
+    return request(`/yaml/${seg(resourceType)}/${namespaceSegment(namespace)}/${seg(name)}`, {
+        query: crdQuery(group, version),
+        signal,
+        fallback: "Couldn't load the YAML for this resource.",
+    })
 }
 
-// Apply YAML changes to a resource
-export async function applyResourceYAML(
+export function applyResourceYAML(
     resourceType: string,
     namespace: string,
     name: string,
     yaml: string,
     group?: string,
-    version?: string
+    version?: string,
 ): Promise<{ message: string; name: string }> {
-    let url = `${API_BASE}/yaml/${encodeURIComponent(resourceType)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`
-
-    // Add CRD group/version as query params if provided
-    if (group && version) {
-        url += `?group=${encodeURIComponent(group)}&version=${encodeURIComponent(version)}`
-    }
-
-    const response = await fetch(url, {
+    return request(`/yaml/${seg(resourceType)}/${namespaceSegment(namespace)}/${seg(name)}`, {
         method: 'PUT',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ yaml }),
+        query: crdQuery(group, version),
+        body: { yaml },
+        fallback: "Couldn't apply the YAML.",
     })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to apply YAML')
-    }
-
-    return response.json()
 }

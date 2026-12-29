@@ -1,127 +1,175 @@
 package main
 
 import (
-	"embed"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
-	"io"
-	"io/fs"
+	"fmt"
 	"log"
-	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
-	"github.com/waiyan/bridge/internal/api"
-	"github.com/waiyan/bridge/internal/janitor"
-	"github.com/waiyan/bridge/internal/k8s"
+	"github.com/waiyan/bridge/internal/api/middleware"
+	"github.com/waiyan/bridge/internal/server"
 )
 
-//go:embed dist/*
-var frontendFS embed.FS
+// Set at build time: -ldflags "-X main.Version=... -X main.BuildTime=...".
+var (
+	Version   = "dev"
+	BuildTime = ""
+)
+
+const (
+	defaultPort     = "8080"
+	shutdownTimeout = 5 * time.Second
+)
 
 func main() {
-	// Parse command-line flags
-	portFlag := flag.String("port", "", "HTTP server port (overrides PORT env var, default: 8080)")
-	flag.Parse()
-
-	// Initialize Kubernetes ClientManager (supports dynamic context switching)
-	// Uses lazy connection: if SSO token is expired, app still starts and will retry on first request
-	clientManager, err := k8s.NewClientManager()
-	if err != nil {
-		// Only fatal errors (e.g., no kubeconfig file) will reach here
-		log.Printf("ERROR: Failed to initialize Kubernetes client: %v", err)
-		log.Printf("Hint: Ensure your kubeconfig is available at ~/.kube/config or set KUBECONFIG environment variable")
+	if err := run(); err != nil {
+		log.Printf("ERROR: %v", err)
 		os.Exit(1)
-	}
-
-	// Log cluster info if available (may be empty if connection failed)
-	contextName, clusterName, serverURL := clientManager.GetClusterInfo()
-	if serverURL != "" {
-		log.Printf("Successfully connected to Kubernetes cluster: %s (context: %s, server: %s)", clusterName, contextName, serverURL)
-	} else {
-		log.Printf("⚠️ Kubernetes client initialized but not connected (will connect on first request)")
-	}
-
-	// Create K8s service wrapper
-	k8sService := k8s.NewService(clientManager)
-
-	// Start the Janitor (cleanup worker) - runs every 10 minutes
-	accessJanitor := janitor.New(k8sService, 10*time.Minute)
-	accessJanitor.Start()
-
-	// Initialize Gin router
-	router := gin.Default()
-
-	// Setup API routes
-	api.SetupRoutes(router, k8sService)
-
-	// Serve embedded frontend (SPA)
-	setupFrontend(router)
-
-	// Get port: CLI flag > environment variable > default
-	port := *portFlag
-	if port == "" {
-		port = os.Getenv("PORT")
-	}
-	if port == "" {
-		port = "8080"
-	}
-
-	log.Printf("Starting Bridge on http://localhost:%s", port)
-	if err := router.Run(":" + port); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
 	}
 }
 
-// setupFrontend configures the router to serve the embedded frontend SPA
-func setupFrontend(router *gin.Engine) {
-	// Get the dist subdirectory from embedded filesystem
-	distFS, err := fs.Sub(frontendFS, "dist")
-	if err != nil {
-		log.Printf("Warning: Frontend assets not embedded (run 'npm run build' in frontend first): %v", err)
-		return
+func run() error {
+	// Command-line flags. Each falls back to an environment variable.
+	portFlag := flag.String("port", "", "HTTP server port (overrides the PORT env var, default: "+defaultPort+")")
+	hostFlag := flag.String("host", envOr("BRIDGE_HOST", server.DefaultHost),
+		"address to listen on (env BRIDGE_HOST). Anything but a loopback address exposes the API to the network")
+	originsFlag := flag.String("allowed-origins", os.Getenv("BRIDGE_ALLOWED_ORIGINS"),
+		"comma-separated extra origins that may use the API, e.g. http://localhost:3000 for the Vite dev server (env BRIDGE_ALLOWED_ORIGINS)")
+	hostsFlag := flag.String("allowed-hosts", os.Getenv("BRIDGE_ALLOWED_HOSTS"),
+		"comma-separated host names Bridge may be opened with besides localhost and its own address, e.g. this machine's name or a reverse proxy (env BRIDGE_ALLOWED_HOSTS)")
+	authFlag := flag.Bool("auth", envBool("BRIDGE_AUTH"),
+		"require a session token; the link to open is printed at startup (env BRIDGE_AUTH=1)")
+	flag.Parse()
+
+	// Get port: CLI flag > environment variable > default
+	portText := *portFlag
+	if portText == "" {
+		portText = os.Getenv("PORT")
+	}
+	if portText == "" {
+		portText = defaultPort
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid port %q: expected a number between 0 and 65535", portText)
 	}
 
-	// Create a file server for the embedded filesystem
-	fileServer := http.FileServer(http.FS(distFS))
+	frontend, err := frontendAssets()
+	if err != nil {
+		return fmt.Errorf("the web application is not embedded in this binary: %w", err)
+	}
 
-	// Serve the frontend for all non-API routes
-	router.NoRoute(func(c *gin.Context) {
-		path := c.Request.URL.Path
-
-		// Don't serve frontend for API routes or WebSocket
-		if strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/ws/") {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Not found"})
-			return
+	token := ""
+	if *authFlag {
+		if token, err = newSessionToken(); err != nil {
+			return fmt.Errorf("cannot generate a session token: %w", err)
 		}
+	}
 
-		// Try to serve the file directly
-		// Remove leading slash for file lookup
-		filePath := strings.TrimPrefix(path, "/")
-		if filePath == "" {
-			filePath = "index.html"
-		}
-
-		// Check if file exists in the embedded fs
-		if file, err := distFS.Open(filePath); err == nil {
-			file.Close()
-			// Serve the actual file
-			fileServer.ServeHTTP(c.Writer, c.Request)
-			return
-		}
-
-		// For SPA: serve index.html for all other routes
-		indexFile, err := distFS.Open("index.html")
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Frontend not found"})
-			return
-		}
-		defer indexFile.Close()
-
-		stat, _ := indexFile.Stat()
-		http.ServeContent(c.Writer, c.Request, "index.html", stat.ModTime(), indexFile.(interface{ io.ReadSeeker }).(io.ReadSeeker))
+	srv, err := server.New(server.Options{
+		Host:           *hostFlag,
+		Port:           port,
+		Frontend:       frontend,
+		AllowedOrigins: splitList(*originsFlag),
+		AllowedHosts:   splitList(*hostsFlag),
+		AuthToken:      token,
+		Version:        Version,
+		BuildTime:      BuildTime,
 	})
+	if err != nil {
+		return fmt.Errorf("%w\nHint: Bridge needs a kubeconfig at ~/.kube/config, or set the KUBECONFIG environment variable", err)
+	}
 
-	log.Println("Frontend embedded and serving from /")
+	if !middleware.IsLoopbackHost(*hostFlag) {
+		if token == "" {
+			log.Printf("WARNING: Bridge is listening on %s, which other machines can reach, and the API is NOT authenticated. "+
+				"Anyone who can connect can read secrets, open shells in pods and change the cluster with your credentials. "+
+				"Use -host 127.0.0.1 (the default), or at least add -auth.", *hostFlag)
+		} else {
+			log.Printf("WARNING: Bridge is listening on %s, which other machines can reach. The session token is sent over plain HTTP; "+
+				"anyone on the network path can read it. Prefer -host 127.0.0.1 (the default).", *hostFlag)
+		}
+	}
+
+	if middleware.IsWildcardHost(*hostFlag) {
+		log.Printf("WARNING: %s accepts requests addressed to localhost or to an IP address. "+
+			"To open Bridge by a host name, list the name in -allowed-hosts; other names are refused.", *hostFlag)
+	}
+
+	if err := srv.Start(); err != nil {
+		return err
+	}
+
+	log.Printf("Bridge %s is running at %s", Version, srv.URL())
+	if token != "" {
+		// The only place the token is ever printed.
+		fmt.Fprintf(os.Stderr, "Open: %s/auth?token=%s\n", srv.URL(), token)
+	}
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case err := <-srv.Done():
+		// The listener failed; there is nothing left to shut down gracefully.
+		if err != nil {
+			return fmt.Errorf("server stopped: %w", err)
+		}
+		return nil
+	case sig := <-signals:
+		log.Printf("Received %s, shutting down", sig)
+		// A second signal ends the process immediately.
+		signal.Stop(signals)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return fmt.Errorf("shutdown did not finish cleanly: %w", err)
+	}
+	log.Printf("Bridge stopped")
+	return nil
+}
+
+// newSessionToken returns 32 random bytes as hex.
+func newSessionToken() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+func envOr(name, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func envBool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// splitList splits a comma-separated list, dropping empty entries.
+func splitList(value string) []string {
+	var items []string
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }

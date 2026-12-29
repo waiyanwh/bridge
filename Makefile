@@ -1,4 +1,6 @@
-.PHONY: all build clean frontend backend dev release
+.PHONY: all build clean frontend backend dev dev-backend release release-all release-prep \
+	release-linux release-darwin release-windows build-linux build-darwin build-windows \
+	desktop desktop-macos desktop-windows desktop-linux desktop-test
 
 VERSION ?= dev
 BUILD_TIME := $(shell date -u '+%Y-%m-%d_%H:%M:%S')
@@ -29,6 +31,7 @@ backend:
 clean:
 	rm -rf frontend/dist
 	rm -rf backend/dist
+	rm -rf backend/desktop/dist
 	rm -f backend/bridge
 	rm -rf bin
 
@@ -36,11 +39,11 @@ clean:
 dev:
 	@echo "Run these in separate terminals:"
 	@echo "  Terminal 1: cd frontend && npm run dev"
-	@echo "  Terminal 2: cd backend && go run .
+	@echo "  Terminal 2: ./backend/dev.sh"
 
 dev-backend:
 	@echo "🔧 Starting backend in dev mode..."
-	@./backend/dev.sh"
+	@./backend/dev.sh
 
 # ============================================
 # Release builds (cross-compilation)
@@ -89,3 +92,39 @@ build-windows:
 	cd frontend && npm install && npm run build
 	rm -rf backend/dist && cp -r frontend/dist backend/dist
 	cd backend && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bridge-windows-amd64.exe .
+
+# ============================================
+# Desktop app (native window around the same server)
+# ============================================
+# backend/desktop is a Go module of its own; backend/desktop/package.sh says
+# what each target needs and produces. Output goes to bin/desktop/.
+
+# The desktop app for the machine you are on.
+desktop:
+	@case "$$(uname -s)" in \
+		Darwin) $(MAKE) desktop-macos ;; \
+		Linux) $(MAKE) desktop-linux ;; \
+		*) $(MAKE) desktop-windows ;; \
+	esac
+
+# Bridge.app (Apple silicon and Intel) and a .dmg. Needs macOS.
+desktop-macos:
+	VERSION=$(VERSION) ./backend/desktop/package.sh macos
+
+# Bridge .exe for amd64 and arm64, plus an installer when makensis is installed. Builds on any host.
+desktop-windows:
+	VERSION=$(VERSION) ./backend/desktop/package.sh windows
+
+# Binary, .deb, .rpm and .tar.gz. On Linux it builds directly; elsewhere inside Docker.
+desktop-linux:
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		VERSION=$(VERSION) ./backend/desktop/package.sh linux; \
+	else \
+		VERSION=$(VERSION) ./backend/desktop/package.sh linux-docker; \
+	fi
+
+# Unit tests of the desktop shell (window placement, environment import, asset marking).
+desktop-test:
+	@mkdir -p backend/desktop/dist
+	@[ -f backend/desktop/dist/index.html ] || echo '<!doctype html><title>Bridge</title>' > backend/desktop/dist/index.html
+	cd backend/desktop && go vet ./... && go test ./...

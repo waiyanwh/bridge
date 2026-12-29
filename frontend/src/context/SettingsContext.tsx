@@ -11,34 +11,60 @@ interface SettingsContextType {
 
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined)
 
+const DEFAULT_REFRESH_INTERVAL = 10000
+
+/** A missing or unusable value means the default; a stored 0 means the user turned auto-refresh off. */
+export function parseRefreshInterval(saved: string | null): number {
+    if (saved === null || saved.trim() === '') return DEFAULT_REFRESH_INTERVAL
+    const value = Number(saved)
+    return Number.isFinite(value) && value >= 0 ? value : DEFAULT_REFRESH_INTERVAL
+}
+
+// Storage can throw (private windows, blocked site data); settings then last for this page only.
+function readSetting(key: string): string | null {
+    try {
+        return localStorage.getItem(key)
+    } catch {
+        return null
+    }
+}
+
+function writeSetting(key: string, value: string) {
+    try {
+        localStorage.setItem(key, value)
+    } catch {
+        // Not persisted.
+    }
+}
+
 export function SettingsProvider({ children }: { children: React.ReactNode }) {
-    // Load initial values from localStorage or defaults
-    const [refreshInterval, setRefreshIntervalState] = useState(() => {
-        const saved = localStorage.getItem('bridge_refreshInterval')
-        return saved ? parseInt(saved, 10) : 10000
-    })
+    const [refreshInterval, setRefreshIntervalState] = useState(() => parseRefreshInterval(readSetting('bridge_refreshInterval')))
 
     const [showSystemNamespaces, setShowSystemNamespacesState] = useState(() => {
-        const saved = localStorage.getItem('bridge_showSystemNamespaces')
+        const saved = readSetting('bridge_showSystemNamespaces')
         return saved === 'true'
     })
 
     const [tableDensity, setTableDensityState] = useState<'compact' | 'normal'>(() => {
-        const saved = localStorage.getItem('bridge_tableDensity')
+        const saved = readSetting('bridge_tableDensity')
         return (saved === 'compact' || saved === 'normal') ? saved : 'normal'
     })
 
     // Auto-save effects
     useEffect(() => {
-        localStorage.setItem('bridge_refreshInterval', refreshInterval.toString())
+        writeSetting('bridge_refreshInterval', refreshInterval.toString())
     }, [refreshInterval])
 
     useEffect(() => {
-        localStorage.setItem('bridge_showSystemNamespaces', showSystemNamespaces.toString())
+        writeSetting('bridge_showSystemNamespaces', showSystemNamespaces.toString())
     }, [showSystemNamespaces])
 
     useEffect(() => {
-        localStorage.setItem('bridge_tableDensity', tableDensity.toString())
+        writeSetting('bridge_tableDensity', tableDensity.toString())
+    }, [tableDensity])
+
+    useEffect(() => {
+        document.documentElement.dataset.tableDensity = tableDensity
     }, [tableDensity])
 
     // Wrappers to update state

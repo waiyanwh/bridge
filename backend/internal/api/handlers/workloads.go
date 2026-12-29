@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -44,6 +43,8 @@ type StatefulSetInfo struct {
 	DesiredCount int32    `json:"desiredCount"`
 	Images       []string `json:"images"`
 	Age          string   `json:"age"`
+	// Selector holds the labels the stateful set selects its pods by.
+	Selector map[string]string `json:"selector,omitempty"`
 }
 
 // DaemonSetInfo represents a DaemonSet
@@ -56,17 +57,10 @@ type DaemonSetInfo struct {
 	Available int32    `json:"available"`
 	Images    []string `json:"images"`
 	Age       string   `json:"age"`
-}
-
-// CronJobInfo represents a CronJob
-type CronJobInfo struct {
-	Name             string `json:"name"`
-	Namespace        string `json:"namespace"`
-	Schedule         string `json:"schedule"`
-	LastScheduleTime string `json:"lastScheduleTime"`
-	Suspend          bool   `json:"suspend"`
-	Active           int    `json:"active"`
-	Age              string `json:"age"`
+	// Selector holds the labels the daemon set selects its pods by.
+	Selector map[string]string `json:"selector,omitempty"`
+	// NodeSelector limits the nodes the daemon set runs on; empty means every node.
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 }
 
 // ListDeploymentsResponse response for listing deployments
@@ -92,85 +86,34 @@ type ListDaemonSetsResponse struct {
 
 // ListCronJobsResponse response for listing cronjobs
 type ListCronJobsResponse struct {
-	CronJobs  []CronJobInfo `json:"cronJobs"`
-	Namespace string        `json:"namespace"`
-	Count     int           `json:"count"`
+	CronJobs  []k8s.CronJobInfo `json:"cronJobs"`
+	Namespace string            `json:"namespace"`
+	Count     int               `json:"count"`
 }
 
 // ListDeployments handles GET /api/v1/deployments
 func (h *WorkloadHandler) ListDeployments(c *gin.Context) {
 	namespace := c.DefaultQuery("namespace", "default")
 
-	var deployments *metav1.PartialObjectMetadataList
-	var err error
-
 	listOpts := metav1.ListOptions{}
-
+	var ns string
 	if namespace == "" || namespace == "all" {
-		clientset, err := h.k8sService.GetClientset()
-		if err != nil {
-			c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-				Error:   "CLIENT_NOT_READY",
-				Message: err.Error(),
-			})
-			return
-		}
-
-		deploymentList, listErr := clientset.AppsV1().Deployments("").List(context.Background(), listOpts)
-		if listErr != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error:   "KUBERNETES_ERROR",
-				Message: listErr.Error(),
-			})
-			return
-		}
-
-		result := make([]DeploymentInfo, 0, len(deploymentList.Items))
-		for _, d := range deploymentList.Items {
-			images := make([]string, 0)
-			for _, container := range d.Spec.Template.Spec.Containers {
-				images = append(images, container.Image)
-			}
-
-			result = append(result, DeploymentInfo{
-				Name:         d.Name,
-				Namespace:    d.Namespace,
-				Replicas:     fmt.Sprintf("%d/%d", d.Status.ReadyReplicas, *d.Spec.Replicas),
-				ReadyCount:   d.Status.ReadyReplicas,
-				DesiredCount: *d.Spec.Replicas,
-				Images:       images,
-				Age:          formatAge(d.CreationTimestamp.Time),
-				Selector:     d.Spec.Selector.MatchLabels,
-			})
-		}
-
-		c.JSON(http.StatusOK, ListDeploymentsResponse{
-			Deployments: result,
-			Namespace:   "all",
-			Count:       len(result),
-		})
-		return
+		ns = ""
+	} else {
+		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	deploymentList, err := clientset.AppsV1().Deployments(namespace).List(context.Background(), listOpts)
+	deploymentList, err := clientset.AppsV1().Deployments(ns).List(c.Request.Context(), listOpts)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
-
-	_ = deployments // unused variable fix
 
 	result := make([]DeploymentInfo, 0, len(deploymentList.Items))
 	for _, d := range deploymentList.Items {
@@ -179,9 +122,14 @@ func (h *WorkloadHandler) ListDeployments(c *gin.Context) {
 			images = append(images, container.Image)
 		}
 
+		// Both are pointers in the API types; never assume they are set.
 		replicas := int32(0)
 		if d.Spec.Replicas != nil {
 			replicas = *d.Spec.Replicas
+		}
+		var selector map[string]string
+		if d.Spec.Selector != nil {
+			selector = d.Spec.Selector.MatchLabels
 		}
 
 		result = append(result, DeploymentInfo{
@@ -192,13 +140,18 @@ func (h *WorkloadHandler) ListDeployments(c *gin.Context) {
 			DesiredCount: replicas,
 			Images:       images,
 			Age:          formatAge(d.CreationTimestamp.Time),
-			Selector:     d.Spec.Selector.MatchLabels,
+			Selector:     selector,
 		})
+	}
+
+	displayNs := namespace
+	if ns == "" {
+		displayNs = "all"
 	}
 
 	c.JSON(http.StatusOK, ListDeploymentsResponse{
 		Deployments: result,
-		Namespace:   namespace,
+		Namespace:   displayNs,
 		Count:       len(result),
 	})
 }
@@ -215,21 +168,15 @@ func (h *WorkloadHandler) ListStatefulSets(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	statefulSetList, err := clientset.AppsV1().StatefulSets(ns).List(context.Background(), listOpts)
+	statefulSetList, err := clientset.AppsV1().StatefulSets(ns).List(c.Request.Context(), listOpts)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -253,6 +200,7 @@ func (h *WorkloadHandler) ListStatefulSets(c *gin.Context) {
 			DesiredCount: replicas,
 			Images:       images,
 			Age:          formatAge(s.CreationTimestamp.Time),
+			Selector:     selectorLabels(s.Spec.Selector),
 		})
 	}
 
@@ -268,6 +216,14 @@ func (h *WorkloadHandler) ListStatefulSets(c *gin.Context) {
 	})
 }
 
+// selectorLabels returns the label part of a selector, nil when there is none.
+func selectorLabels(selector *metav1.LabelSelector) map[string]string {
+	if selector == nil {
+		return nil
+	}
+	return selector.MatchLabels
+}
+
 // ListDaemonSets handles GET /api/v1/daemonsets
 func (h *WorkloadHandler) ListDaemonSets(c *gin.Context) {
 	namespace := c.DefaultQuery("namespace", "default")
@@ -280,21 +236,15 @@ func (h *WorkloadHandler) ListDaemonSets(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	daemonSetList, err := clientset.AppsV1().DaemonSets(ns).List(context.Background(), listOpts)
+	daemonSetList, err := clientset.AppsV1().DaemonSets(ns).List(c.Request.Context(), listOpts)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -306,14 +256,16 @@ func (h *WorkloadHandler) ListDaemonSets(c *gin.Context) {
 		}
 
 		result = append(result, DaemonSetInfo{
-			Name:      ds.Name,
-			Namespace: ds.Namespace,
-			Desired:   ds.Status.DesiredNumberScheduled,
-			Current:   ds.Status.CurrentNumberScheduled,
-			Ready:     ds.Status.NumberReady,
-			Available: ds.Status.NumberAvailable,
-			Images:    images,
-			Age:       formatAge(ds.CreationTimestamp.Time),
+			Name:         ds.Name,
+			Namespace:    ds.Namespace,
+			Desired:      ds.Status.DesiredNumberScheduled,
+			Current:      ds.Status.CurrentNumberScheduled,
+			Ready:        ds.Status.NumberReady,
+			Available:    ds.Status.NumberAvailable,
+			Images:       images,
+			Age:          formatAge(ds.CreationTimestamp.Time),
+			Selector:     selectorLabels(ds.Spec.Selector),
+			NodeSelector: ds.Spec.Template.Spec.NodeSelector,
 		})
 	}
 
@@ -333,7 +285,6 @@ func (h *WorkloadHandler) ListDaemonSets(c *gin.Context) {
 func (h *WorkloadHandler) ListCronJobs(c *gin.Context) {
 	namespace := c.DefaultQuery("namespace", "default")
 
-	listOpts := metav1.ListOptions{}
 	var ns string
 	if namespace == "" || namespace == "all" {
 		ns = ""
@@ -341,45 +292,16 @@ func (h *WorkloadHandler) ListCronJobs(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	cronJobList, err := clientset.BatchV1().CronJobs(ns).List(context.Background(), listOpts)
+	result, err := k8s.ListCronJobs(c.Request.Context(), clientset, ns)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
-	}
-
-	result := make([]CronJobInfo, 0, len(cronJobList.Items))
-	for _, cj := range cronJobList.Items {
-		lastSchedule := "Never"
-		if cj.Status.LastScheduleTime != nil {
-			lastSchedule = formatAge(cj.Status.LastScheduleTime.Time) + " ago"
-		}
-
-		suspend := false
-		if cj.Spec.Suspend != nil {
-			suspend = *cj.Spec.Suspend
-		}
-
-		result = append(result, CronJobInfo{
-			Name:             cj.Name,
-			Namespace:        cj.Namespace,
-			Schedule:         cj.Spec.Schedule,
-			LastScheduleTime: lastSchedule,
-			Suspend:          suspend,
-			Active:           len(cj.Status.Active),
-			Age:              formatAge(cj.CreationTimestamp.Time),
-		})
 	}
 
 	displayNs := namespace

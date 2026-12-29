@@ -8,11 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sso"
+	ssotypes "github.com/aws/aws-sdk-go-v2/service/sso/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssooidc"
 	"github.com/aws/aws-sdk-go-v2/service/ssooidc/types"
 )
@@ -28,28 +29,32 @@ const (
 
 // SSOClient handles AWS SSO OIDC operations using native SDK
 type SSOClient struct {
-	storage *Storage
+	storage    *Storage
+	pending    *pendingAuthorizations
+	newSSOAPI  func(ctx context.Context, region string) (ssoAPI, error)
+	newOIDCAPI func(ctx context.Context, region string) (oidcAPI, error)
 }
 
 // NewSSOClient creates a new SSO client
 func NewSSOClient() *SSOClient {
 	return &SSOClient{
-		storage: NewStorage(),
+		storage:    NewStorage(),
+		pending:    newPendingAuthorizations(),
+		newSSOAPI:  createSSOClient,
+		newOIDCAPI: createOIDCClient,
 	}
 }
 
-// DeviceAuthorizationResult contains the result of starting device authorization
-type DeviceAuthorizationResult struct {
-	DeviceCode              string `json:"deviceCode"`
-	UserCode                string `json:"userCode"`
-	VerificationUri         string `json:"verificationUri"`
-	VerificationUriComplete string `json:"verificationUriComplete"`
-	ExpiresIn               int32  `json:"expiresIn"`
-	Interval                int32  `json:"interval"`
-	ClientId                string `json:"clientId"`
-	ClientSecret            string `json:"clientSecret"`
-	StartUrl                string `json:"startUrl"`
-	Region                  string `json:"region"`
+// DeviceAuthorization is a started device authorization, as far as anyone
+// outside this package needs to know it. The device code and the client secret
+// stay in memory here; ID refers to them.
+type DeviceAuthorization struct {
+	ID                      string
+	UserCode                string
+	VerificationUri         string
+	VerificationUriComplete string
+	ExpiresIn               int32
+	Interval                int32
 }
 
 // TokenResult contains the access token after successful authorization
@@ -67,12 +72,6 @@ type Account struct {
 	AccountId   string `json:"accountId"`
 	AccountName string `json:"accountName"`
 	EmailAddr   string `json:"emailAddress"`
-}
-
-// AccountRole represents a role in an AWS account
-type AccountRole struct {
-	RoleName  string `json:"roleName"`
-	AccountId string `json:"accountId"`
 }
 
 // AccountWithRoles represents an account with its available roles
@@ -109,27 +108,9 @@ type SessionStatus struct {
 	LastSynced  time.Time `json:"lastSynced,omitempty"`
 }
 
-// createOIDCClient creates a new SSO OIDC client for the given region
-func createOIDCClient(ctx context.Context, region string) (*ssooidc.Client, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS config: %w", err)
-	}
-	return ssooidc.NewFromConfig(cfg), nil
-}
-
-// createSSOClient creates a new SSO client for the given region
-func createSSOClient(ctx context.Context, region string) (*sso.Client, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS config: %w", err)
-	}
-	return sso.NewFromConfig(cfg), nil
-}
-
 // StartDeviceAuthorization initiates the device authorization flow using native AWS SDK
-func (c *SSOClient) StartDeviceAuthorization(ctx context.Context, startUrl, region string) (*DeviceAuthorizationResult, error) {
-	oidcClient, err := createOIDCClient(ctx, region)
+func (c *SSOClient) StartDeviceAuthorization(ctx context.Context, startUrl, region string) (*DeviceAuthorization, error) {
+	oidcClient, err := c.newOIDCAPI(ctx, region)
 	if err != nil {
 		return nil, err
 	}
@@ -154,42 +135,74 @@ func (c *SSOClient) StartDeviceAuthorization(ctx context.Context, startUrl, regi
 		return nil, fmt.Errorf("failed to start device authorization: %w", err)
 	}
 
-	result := &DeviceAuthorizationResult{
-		DeviceCode:              aws.ToString(authOutput.DeviceCode),
+	// Usually there is no such file; a leftover is not worth failing for.
+	_ = c.storage.DeletePendingAuth(startUrl)
+
+	id, err := c.pending.add(pendingAuthorization{
+		deviceCode:   aws.ToString(authOutput.DeviceCode),
+		clientId:     aws.ToString(registerOutput.ClientId),
+		clientSecret: aws.ToString(registerOutput.ClientSecret),
+		startUrl:     startUrl,
+		region:       region,
+	}, time.Duration(authOutput.ExpiresIn)*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	return &DeviceAuthorization{
+		ID:                      id,
 		UserCode:                aws.ToString(authOutput.UserCode),
 		VerificationUri:         aws.ToString(authOutput.VerificationUri),
 		VerificationUriComplete: aws.ToString(authOutput.VerificationUriComplete),
 		ExpiresIn:               authOutput.ExpiresIn,
 		Interval:                authOutput.Interval,
-		ClientId:                aws.ToString(registerOutput.ClientId),
-		ClientSecret:            aws.ToString(registerOutput.ClientSecret),
-		StartUrl:                startUrl,
-		Region:                  region,
-	}
-
-	// Store the pending authorization (includes clientId and clientSecret for later use)
-	if err := c.storage.StorePendingAuth(result); err != nil {
-		log.Printf("Warning: failed to store pending auth: %v", err)
-	}
-
-	return result, nil
+	}, nil
 }
 
-// PollForToken polls for the token using native AWS SDK
-func (c *SSOClient) PollForToken(ctx context.Context, deviceCode, clientId, clientSecret, region, startUrl string, interval int32, expiresIn int32) (*TokenResult, error) {
-	oidcClient, err := createOIDCClient(ctx, region)
+// ErrTokenNotStored is returned when AWS issued a token that Bridge could not
+// save. The user is not signed in then: every later call reads the saved token.
+var ErrTokenNotStored = errors.New("AWS approved the sign-in, but Bridge could not save it in its data directory (.bridge in your home directory)")
+
+// How CompleteDeviceAuthorization polls, whatever AWS suggested.
+const (
+	devicePollInterval = 5 * time.Second
+	devicePollTimeout  = 5 * time.Minute
+)
+
+// CompleteDeviceAuthorization waits until the user has approved the device
+// authorization with this ID, and stores the token.
+//
+// An ID works once: it is forgotten as soon as the wait begins, so nothing is
+// left behind whether the wait ends with a token, a refusal, a timeout or a
+// cancelled request. The error is ErrDeviceAuthorizationNotFound for an ID
+// that is unknown, used or expired, and wraps ErrTokenNotStored when the token
+// could not be saved.
+func (c *SSOClient) CompleteDeviceAuthorization(ctx context.Context, id string) (*TokenResult, error) {
+	auth, ok := c.pending.take(id)
+	if !ok {
+		return nil, ErrDeviceAuthorizationNotFound
+	}
+	return c.pollForToken(ctx, auth, devicePollInterval, devicePollTimeout)
+}
+
+// sleepContext waits for d, or until ctx ends, whichever comes first. A
+// cancelled request must not keep its goroutine asleep between polls.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// pollForToken polls for the token using native AWS SDK
+func (c *SSOClient) pollForToken(ctx context.Context, auth pendingAuthorization, pollInterval, timeout time.Duration) (*TokenResult, error) {
+	oidcClient, err := c.newOIDCAPI(ctx, auth.region)
 	if err != nil {
 		return nil, err
-	}
-
-	pollInterval := time.Duration(interval) * time.Second
-	if pollInterval < 1*time.Second {
-		pollInterval = 5 * time.Second
-	}
-
-	timeout := time.Duration(expiresIn) * time.Second
-	if timeout < 1*time.Minute {
-		timeout = 5 * time.Minute
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -201,9 +214,9 @@ func (c *SSOClient) PollForToken(ctx context.Context, deviceCode, clientId, clie
 		default:
 			// Attempt to create token
 			tokenOutput, err := oidcClient.CreateToken(ctx, &ssooidc.CreateTokenInput{
-				ClientId:     aws.String(clientId),
-				ClientSecret: aws.String(clientSecret),
-				DeviceCode:   aws.String(deviceCode),
+				ClientId:     aws.String(auth.clientId),
+				ClientSecret: aws.String(auth.clientSecret),
+				DeviceCode:   aws.String(auth.deviceCode),
 				GrantType:    aws.String(GrantType),
 			})
 
@@ -216,13 +229,17 @@ func (c *SSOClient) PollForToken(ctx context.Context, deviceCode, clientId, clie
 
 				if errors.As(err, &authPending) {
 					// Authorization is still pending, wait and retry
-					time.Sleep(pollInterval)
+					if err := sleepContext(ctx, pollInterval); err != nil {
+						return nil, err
+					}
 					continue
 				}
 				if errors.As(err, &slowDown) {
 					// We're polling too fast, increase interval
 					pollInterval += 5 * time.Second
-					time.Sleep(pollInterval)
+					if err := sleepContext(ctx, pollInterval); err != nil {
+						return nil, err
+					}
 					continue
 				}
 				if errors.As(err, &expiredToken) {
@@ -235,13 +252,17 @@ func (c *SSOClient) PollForToken(ctx context.Context, deviceCode, clientId, clie
 				// Check error message for authorization pending (fallback)
 				if strings.Contains(err.Error(), "AuthorizationPendingException") ||
 					strings.Contains(err.Error(), "authorization_pending") {
-					time.Sleep(pollInterval)
+					if err := sleepContext(ctx, pollInterval); err != nil {
+						return nil, err
+					}
 					continue
 				}
 				if strings.Contains(err.Error(), "SlowDownException") ||
 					strings.Contains(err.Error(), "slow_down") {
 					pollInterval += 5 * time.Second
-					time.Sleep(pollInterval)
+					if err := sleepContext(ctx, pollInterval); err != nil {
+						return nil, err
+					}
 					continue
 				}
 
@@ -256,17 +277,15 @@ func (c *SSOClient) PollForToken(ctx context.Context, deviceCode, clientId, clie
 				TokenType:    aws.ToString(tokenOutput.TokenType),
 				ExpiresAt:    expiresAt,
 				RefreshToken: aws.ToString(tokenOutput.RefreshToken),
-				StartUrl:     startUrl,
-				Region:       region,
+				StartUrl:     auth.startUrl,
+				Region:       auth.region,
 			}
 
 			// Store the token
-			if err := c.storage.StoreToken(startUrl, result); err != nil {
-				log.Printf("Warning: failed to store token: %v", err)
+			if err := c.storage.StoreToken(auth.startUrl, result); err != nil {
+				log.Printf("Error: failed to store token: %v", err)
+				return nil, tokenNotStoredError(err)
 			}
-
-			// Clean up pending auth
-			c.storage.DeletePendingAuth(startUrl)
 
 			return result, nil
 		}
@@ -275,18 +294,23 @@ func (c *SSOClient) PollForToken(ctx context.Context, deviceCode, clientId, clie
 	return nil, fmt.Errorf("authorization timed out")
 }
 
-// ListAccounts lists all AWS accounts using native AWS SDK
-func (c *SSOClient) ListAccounts(ctx context.Context, accessToken, region string) ([]Account, error) {
-	ssoClient, err := createSSOClient(ctx, region)
-	if err != nil {
-		return nil, err
+// tokenNotStoredError explains why a token could not be saved. It is shown to
+// the user, so it takes only the cause from err and not the path of the file.
+func tokenNotStoredError(err error) error {
+	var cause syscall.Errno
+	if errors.As(err, &cause) {
+		return fmt.Errorf("%w: %v", ErrTokenNotStored, cause)
 	}
+	return ErrTokenNotStored
+}
 
+// listAccounts lists every AWS account the token gives access to.
+func listAccounts(ctx context.Context, api ssoAPI, accessToken string) ([]Account, error) {
 	var accounts []Account
 	var nextToken *string
 
 	for {
-		output, err := ssoClient.ListAccounts(ctx, &sso.ListAccountsInput{
+		output, err := api.ListAccounts(ctx, &sso.ListAccountsInput{
 			AccessToken: aws.String(accessToken),
 			NextToken:   nextToken,
 		})
@@ -303,26 +327,19 @@ func (c *SSOClient) ListAccounts(ctx context.Context, accessToken, region string
 		}
 
 		if output.NextToken == nil {
-			break
+			return accounts, nil
 		}
 		nextToken = output.NextToken
 	}
-
-	return accounts, nil
 }
 
-// ListAccountRoles lists all roles for an account using native AWS SDK
-func (c *SSOClient) ListAccountRoles(ctx context.Context, accessToken, accountId, region string) ([]AccountRole, error) {
-	ssoClient, err := createSSOClient(ctx, region)
-	if err != nil {
-		return nil, err
-	}
-
-	var roles []AccountRole
+// listAccountRoles lists the names of all roles of an account.
+func listAccountRoles(ctx context.Context, api ssoAPI, accessToken, accountId string) ([]string, error) {
+	roles := []string{}
 	var nextToken *string
 
 	for {
-		output, err := ssoClient.ListAccountRoles(ctx, &sso.ListAccountRolesInput{
+		output, err := api.ListAccountRoles(ctx, &sso.ListAccountRolesInput{
 			AccessToken: aws.String(accessToken),
 			AccountId:   aws.String(accountId),
 			NextToken:   nextToken,
@@ -332,30 +349,20 @@ func (c *SSOClient) ListAccountRoles(ctx context.Context, accessToken, accountId
 		}
 
 		for _, role := range output.RoleList {
-			roles = append(roles, AccountRole{
-				RoleName:  aws.ToString(role.RoleName),
-				AccountId: aws.ToString(role.AccountId),
-			})
+			roles = append(roles, aws.ToString(role.RoleName))
 		}
 
 		if output.NextToken == nil {
-			break
+			return roles, nil
 		}
 		nextToken = output.NextToken
 	}
-
-	return roles, nil
 }
 
-// GetRoleCredentials fetches temporary credentials for a role using native AWS SDK
+// getRoleCredentials fetches temporary credentials for a role using native AWS SDK
 // This is the "Leapp Secret" - we get the credentials directly without needing SSO config
-func (c *SSOClient) GetRoleCredentials(ctx context.Context, accessToken, accountId, roleName, region string) (*RoleCredentials, error) {
-	ssoClient, err := createSSOClient(ctx, region)
-	if err != nil {
-		return nil, err
-	}
-
-	output, err := ssoClient.GetRoleCredentials(ctx, &sso.GetRoleCredentialsInput{
+func getRoleCredentials(ctx context.Context, api ssoAPI, accessToken, accountId, roleName string) (*RoleCredentials, error) {
+	output, err := api.GetRoleCredentials(ctx, &sso.GetRoleCredentialsInput{
 		AccessToken: aws.String(accessToken),
 		AccountId:   aws.String(accountId),
 		RoleName:    aws.String(roleName),
@@ -365,6 +372,11 @@ func (c *SSOClient) GetRoleCredentials(ctx context.Context, accessToken, account
 	}
 
 	creds := output.RoleCredentials
+	if creds == nil {
+		// The field is a pointer. Credentials are also refreshed outside of
+		// requests, where a nil dereference would end the whole process.
+		return nil, fmt.Errorf("failed to get role credentials: AWS returned no credentials for role %s in account %s", roleName, accountId)
+	}
 	expiration := time.UnixMilli(creds.Expiration)
 
 	return &RoleCredentials{
@@ -375,45 +387,107 @@ func (c *SSOClient) GetRoleCredentials(ctx context.Context, accessToken, account
 	}, nil
 }
 
-// SyncSession fetches all accounts and roles for a session and stores them
-func (c *SSOClient) SyncSession(ctx context.Context, sessionName, startUrl, region string) (*SSOSession, error) {
+// FailedAccount is an account whose roles could not be read during a sync.
+type FailedAccount struct {
+	AccountId   string `json:"accountId"`
+	AccountName string `json:"accountName"`
+	Reason      string `json:"reason"` // readable, never contains a credential
+	// PreviousRolesKept is true when the session still has this account, with
+	// the roles of the last sync that could read them. Otherwise the account is
+	// missing from the session.
+	PreviousRolesKept bool `json:"previousRolesKept"`
+}
+
+// SyncSession fetches all accounts and roles for a session and stores them.
+//
+// An account whose roles cannot be read is returned in failed. It keeps the
+// roles of the previous sync, unless AWS says that the account is gone or no
+// longer accessible; then it is left out of the session.
+//
+// Nothing is stored when the accounts cannot be listed, the sign-in is refused,
+// or ctx ends: the previous accounts are better than a list that is missing
+// whatever had not been read yet. For the same reason the stored session is
+// returned as it is when the roles of no account at all could be read.
+func (c *SSOClient) SyncSession(ctx context.Context, sessionName, startUrl, region string) (session *SSOSession, failed []FailedAccount, err error) {
 	// Get token for this session
 	token, err := c.storage.GetToken(startUrl)
 	if err != nil {
-		return nil, fmt.Errorf("no valid token found: %w (please login first)", err)
+		return nil, nil, fmt.Errorf("no valid token found: %w (please login first)", err)
 	}
 
 	if token.ExpiresAt.Before(time.Now()) {
-		return nil, fmt.Errorf("token expired, please login again")
+		return nil, nil, fmt.Errorf("token expired, please login again")
+	}
+
+	api, err := c.newSSOAPI(ctx, region)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// List all accounts
-	accounts, err := c.ListAccounts(ctx, token.AccessToken, region)
+	accounts, err := listAccounts(ctx, api, token.AccessToken)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list accounts: %w", err)
+		return nil, nil, err
 	}
 
-	// For each account, list roles
-	var accountsWithRoles []AccountWithRoles
-	for _, acc := range accounts {
-		roles, err := c.ListAccountRoles(ctx, token.AccessToken, acc.AccountId, region)
-		if err != nil {
-			log.Printf("Warning: failed to list roles for account %s: %v", acc.AccountId, err)
+	// List the roles of every account. Each result goes to the place of its
+	// account, so the order stays the one AWS lists the accounts in.
+	type roleResult struct {
+		roles []string
+		err   error
+	}
+	results := make([]roleResult, len(accounts))
+	forEachBounded(ctx, len(accounts), maxConcurrentAWSCalls, func(i int) {
+		roles, err := listAccountRoles(ctx, api, token.AccessToken, accounts[i].AccountId)
+		results[i] = roleResult{roles: roles, err: err}
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("failed to list account roles: %w", err)
+	}
+
+	// The roles each account had until now. Read only when they are needed.
+	var previous *SSOSession
+	previousRoles := map[string][]string{}
+	for _, result := range results {
+		if result.err != nil {
+			previous = c.previousSession(sessionName, startUrl)
+			break
+		}
+	}
+	if previous != nil {
+		for _, acc := range previous.Accounts {
+			previousRoles[acc.AccountId] = acc.Roles
+		}
+	}
+
+	accountsWithRoles := make([]AccountWithRoles, 0, len(accounts))
+	for i, acc := range accounts {
+		if err := results[i].err; err != nil {
+			var unauthorized *ssotypes.UnauthorizedException
+			if errors.As(err, &unauthorized) {
+				return nil, nil, err // the sign-in ended; this is not about the account
+			}
+			reason := accountFailureReason(err)
+			log.Printf("Warning: failed to list roles for account %s: %s", acc.AccountId, reason)
+			roles, known := previousRoles[acc.AccountId]
+			keep := known && !isAccessGone(err)
+			failed = append(failed, FailedAccount{AccountId: acc.AccountId, AccountName: acc.AccountName, Reason: reason, PreviousRolesKept: keep})
+			if keep {
+				accountsWithRoles = append(accountsWithRoles, AccountWithRoles{Account: acc, Roles: roles})
+			}
 			continue
 		}
-
-		roleNames := make([]string, len(roles))
-		for i, r := range roles {
-			roleNames[i] = r.RoleName
-		}
-
-		accountsWithRoles = append(accountsWithRoles, AccountWithRoles{
-			Account: acc,
-			Roles:   roleNames,
-		})
+		accountsWithRoles = append(accountsWithRoles, AccountWithRoles{Account: acc, Roles: results[i].roles})
 	}
 
-	session := &SSOSession{
+	if previous != nil && len(failed) == len(accounts) {
+		for i := range failed {
+			_, failed[i].PreviousRolesKept = previousRoles[failed[i].AccountId]
+		}
+		return previous, failed, nil
+	}
+
+	session = &SSOSession{
 		Name:        sessionName,
 		StartUrl:    startUrl,
 		Region:      region,
@@ -424,10 +498,62 @@ func (c *SSOClient) SyncSession(ctx context.Context, sessionName, startUrl, regi
 
 	// Store the session
 	if err := c.storage.StoreSession(session); err != nil {
-		return nil, fmt.Errorf("failed to store session: %w", err)
+		return nil, nil, fmt.Errorf("failed to store session: %w", err)
 	}
 
-	return session, nil
+	return session, failed, nil
+}
+
+// previousSession returns the stored session with this name, or nil when there
+// is none or it belongs to another start URL.
+func (c *SSOClient) previousSession(sessionName, startUrl string) *SSOSession {
+	previous, err := c.storage.GetSession(sessionName)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Warning: failed to read the previous accounts of session %s: %v", sessionName, err)
+		}
+		return nil
+	}
+	if previous.StartUrl != startUrl {
+		return nil
+	}
+	return previous
+}
+
+// isAccessGone reports whether AWS says that the account or role does not exist
+// for this user any more. Every other error may be gone at the next attempt.
+func isAccessGone(err error) bool {
+	var notFound *ssotypes.ResourceNotFoundException
+	if errors.As(err, &notFound) {
+		return true
+	}
+	// The SDK has no types for these; they arrive as a generic API error.
+	var apiErr interface{ ErrorCode() string }
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "ForbiddenException", "AccessDeniedException", "AccessDenied":
+			return true
+		}
+	}
+	return false
+}
+
+// accountFailureReason explains in a sentence why the roles of an account
+// could not be read. It is shown to the user, so it is built from the kind of
+// error only: the text of an SDK error is long and includes request details.
+func accountFailureReason(err error) string {
+	var throttled *ssotypes.TooManyRequestsException
+	var notFound *ssotypes.ResourceNotFoundException
+	var apiErr interface{ ErrorCode() string }
+	switch {
+	case errors.As(err, &throttled):
+		return "AWS is limiting requests at the moment."
+	case errors.As(err, &notFound):
+		return "AWS no longer lists this account for you."
+	case errors.As(err, &apiErr):
+		return fmt.Sprintf("AWS refused the request (%s).", apiErr.ErrorCode())
+	}
+	return "AWS could not be reached."
 }
 
 // GetSession retrieves a stored session
@@ -445,34 +571,37 @@ func (c *SSOClient) DeleteSession(sessionName string) error {
 	return c.storage.DeleteSession(sessionName)
 }
 
+// roleProfile is one AWS profile of the generated config.
+type roleProfile struct {
+	session *SSOSession
+	account *AccountWithRoles
+	role    string
+	api     ssoAPI
+	token   string
+	creds   *RoleCredentials // nil when AWS did not issue any
+	gone    bool             // AWS says the role is not available any more
+}
+
+func (p *roleProfile) name() string {
+	return fmt.Sprintf("bridge-%s-%s", sanitizeName(p.account.AccountName), sanitizeName(p.role))
+}
+
 // GenerateBridgeConfig generates a Bridge-managed AWS config file with STATIC credentials
 // This is the "Leapp trick" - kubectl doesn't need to know about SSO at all!
+//
+// A profile whose credentials cannot be fetched at the moment keeps the entry it
+// has in the existing files. When ctx ends before all credentials were fetched,
+// the existing files are left as they are.
 func (c *SSOClient) GenerateBridgeConfig(ctx context.Context) error {
 	sessions, err := c.ListSessions()
 	if err != nil {
 		return err
 	}
 
-	homeDir, _ := os.UserHomeDir()
-	bridgeConfigDir := filepath.Join(homeDir, ".bridge", "aws")
-	if err := os.MkdirAll(bridgeConfigDir, 0700); err != nil {
-		return err
-	}
-
-	configPath := filepath.Join(bridgeConfigDir, "config")
-	credentialsPath := filepath.Join(bridgeConfigDir, "credentials")
-
-	var configContent strings.Builder
-	var credentialsContent strings.Builder
-
-	// Header comments
-	configContent.WriteString("# Bridge-managed AWS config - DO NOT EDIT MANUALLY\n")
-	configContent.WriteString("# This file is regenerated automatically\n\n")
-
-	credentialsContent.WriteString("# Bridge-managed AWS credentials - DO NOT EDIT MANUALLY\n")
-	credentialsContent.WriteString("# This file is regenerated automatically\n\n")
-
-	for _, session := range sessions {
+	// Collect the profiles first: their order is the order in the files.
+	var profiles []roleProfile
+	for i := range sessions {
+		session := &sessions[i]
 		// Get the token for this session
 		token, err := c.storage.GetToken(session.StartUrl)
 		if err != nil {
@@ -485,47 +614,70 @@ func (c *SSOClient) GenerateBridgeConfig(ctx context.Context) error {
 			continue
 		}
 
-		// For each account/role, get credentials and write as static profile
-		for _, acc := range session.Accounts {
-			for _, role := range acc.Roles {
-				profileName := fmt.Sprintf("bridge-%s-%s", sanitizeName(acc.AccountName), sanitizeName(role))
-
-				// Get temporary credentials using the "Leapp secret"
-				creds, err := c.GetRoleCredentials(ctx, token.AccessToken, acc.AccountId, role, session.Region)
-				if err != nil {
-					log.Printf("Warning: failed to get credentials for %s/%s: %v", acc.AccountName, role, err)
-					continue
-				}
-
-				// Write config profile (just region)
-				configContent.WriteString(fmt.Sprintf("[profile %s]\n", profileName))
-				configContent.WriteString(fmt.Sprintf("region = %s\n", session.Region))
-				configContent.WriteString(fmt.Sprintf("# Account: %s (%s)\n", acc.AccountName, acc.AccountId))
-				configContent.WriteString(fmt.Sprintf("# Role: %s\n", role))
-				configContent.WriteString(fmt.Sprintf("# Expires: %s\n", creds.Expiration.Format(time.RFC3339)))
-				configContent.WriteString("\n")
-
-				// Write credentials (the actual keys)
-				credentialsContent.WriteString(fmt.Sprintf("[%s]\n", profileName))
-				credentialsContent.WriteString(fmt.Sprintf("aws_access_key_id = %s\n", creds.AccessKeyId))
-				credentialsContent.WriteString(fmt.Sprintf("aws_secret_access_key = %s\n", creds.SecretAccessKey))
-				credentialsContent.WriteString(fmt.Sprintf("aws_session_token = %s\n", creds.SessionToken))
-				credentialsContent.WriteString("\n")
+		api, err := c.newSSOAPI(ctx, session.Region)
+		if err != nil {
+			return err
+		}
+		for j := range session.Accounts {
+			for _, role := range session.Accounts[j].Roles {
+				profiles = append(profiles, roleProfile{session: session, account: &session.Accounts[j], role: role, api: api, token: token.AccessToken})
 			}
 		}
 	}
 
-	// Write config file
-	if err := os.WriteFile(configPath, []byte(configContent.String()), 0600); err != nil {
-		return fmt.Errorf("failed to write config: %w", err)
+	forEachBounded(ctx, len(profiles), maxConcurrentAWSCalls, func(i int) {
+		p := &profiles[i]
+		// Get temporary credentials using the "Leapp secret"
+		creds, err := getRoleCredentials(ctx, p.api, p.token, p.account.AccountId, p.role)
+		if err != nil {
+			log.Printf("Warning: failed to get credentials for %s/%s: %v", p.account.AccountName, p.role, err)
+			p.gone = isAccessGone(err)
+			return
+		}
+		p.creds = creds
+	})
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("failed to get role credentials: %w", err)
 	}
 
-	// Write credentials file
-	if err := os.WriteFile(credentialsPath, []byte(credentialsContent.String()), 0600); err != nil {
-		return fmt.Errorf("failed to write credentials: %w", err)
+	var configContent strings.Builder
+	var credentialsContent strings.Builder
+
+	// Header comments
+	configContent.WriteString("# Bridge-managed AWS config - DO NOT EDIT MANUALLY\n")
+	configContent.WriteString("# This file is regenerated automatically\n\n")
+
+	credentialsContent.WriteString("# Bridge-managed AWS credentials - DO NOT EDIT MANUALLY\n")
+	credentialsContent.WriteString("# This file is regenerated automatically\n\n")
+
+	var keep []string // profiles to take over from the existing files
+	for _, p := range profiles {
+		profileName := p.name()
+		if p.creds == nil {
+			if !p.gone {
+				keep = append(keep, profileName)
+			}
+			continue
+		}
+
+		// Write config profile (just region)
+		fmt.Fprintf(&configContent, "[profile %s]\n", profileName)
+		fmt.Fprintf(&configContent, "region = %s\n", p.session.Region)
+		fmt.Fprintf(&configContent, "# Account: %s (%s)\n", p.account.AccountName, p.account.AccountId)
+		fmt.Fprintf(&configContent, "# Role: %s\n", p.role)
+		fmt.Fprintf(&configContent, "# Expires: %s\n", p.creds.Expiration.Format(time.RFC3339))
+		configContent.WriteString("\n")
+
+		// Write credentials (the actual keys)
+		fmt.Fprintf(&credentialsContent, "[%s]\n", profileName)
+		fmt.Fprintf(&credentialsContent, "aws_access_key_id = %s\n", p.creds.AccessKeyId)
+		fmt.Fprintf(&credentialsContent, "aws_secret_access_key = %s\n", p.creds.SecretAccessKey)
+		fmt.Fprintf(&credentialsContent, "aws_session_token = %s\n", p.creds.SessionToken)
+		credentialsContent.WriteString("\n")
 	}
 
-	return nil
+	// Write the config and credentials files (atomically, mode 0600)
+	return c.storage.writeAWSFiles(configContent.String(), credentialsContent.String(), keep)
 }
 
 // GenerateProfileCredentials generates credentials for a specific profile
@@ -558,7 +710,11 @@ func (c *SSOClient) GenerateProfileCredentials(ctx context.Context, sessionName,
 	}
 
 	// Get credentials
-	creds, err := c.GetRoleCredentials(ctx, token.AccessToken, accountId, roleName, session.Region)
+	api, err := c.newSSOAPI(ctx, session.Region)
+	if err != nil {
+		return nil, "", err
+	}
+	creds, err := getRoleCredentials(ctx, api, token.AccessToken, accountId, roleName)
 	if err != nil {
 		return nil, "", err
 	}
@@ -567,52 +723,12 @@ func (c *SSOClient) GenerateProfileCredentials(ctx context.Context, sessionName,
 	profileName := fmt.Sprintf("bridge-%s-%s", sanitizeName(accountName), sanitizeName(roleName))
 
 	// Write credentials to Bridge's managed files
-	homeDir, _ := os.UserHomeDir()
-	bridgeConfigDir := filepath.Join(homeDir, ".bridge", "aws")
-	if err := os.MkdirAll(bridgeConfigDir, 0700); err != nil {
-		return nil, "", err
-	}
-
-	// Append/update config
-	configPath := filepath.Join(bridgeConfigDir, "config")
 	configEntry := fmt.Sprintf("\n[profile %s]\nregion = %s\n# Account: %s (%s)\n# Role: %s\n# Expires: %s\n",
 		profileName, session.Region, accountName, accountId, roleName, creds.Expiration.Format(time.RFC3339))
-
-	// Read existing config
-	existingConfig, _ := os.ReadFile(configPath)
-	if !strings.Contains(string(existingConfig), fmt.Sprintf("[profile %s]", profileName)) {
-		f, err := os.OpenFile(configPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			return nil, "", err
-		}
-		defer f.Close()
-		f.WriteString(configEntry)
-	}
-
-	// Append/update credentials
-	credentialsPath := filepath.Join(bridgeConfigDir, "credentials")
 	credEntry := fmt.Sprintf("\n[%s]\naws_access_key_id = %s\naws_secret_access_key = %s\naws_session_token = %s\n",
 		profileName, creds.AccessKeyId, creds.SecretAccessKey, creds.SessionToken)
 
-	// Read existing credentials and update
-	existingCreds, _ := os.ReadFile(credentialsPath)
-	credStr := string(existingCreds)
-
-	// Remove existing entry if present
-	if idx := strings.Index(credStr, fmt.Sprintf("[%s]", profileName)); idx >= 0 {
-		// Find the end of this section (next [ or end of file)
-		endIdx := strings.Index(credStr[idx+1:], "\n[")
-		if endIdx == -1 {
-			credStr = credStr[:idx]
-		} else {
-			credStr = credStr[:idx] + credStr[idx+1+endIdx+1:]
-		}
-	}
-
-	// Append new entry
-	credStr += credEntry
-
-	if err := os.WriteFile(credentialsPath, []byte(credStr), 0600); err != nil {
+	if err := c.storage.upsertAWSProfile(profileName, configEntry, credEntry); err != nil {
 		return nil, "", err
 	}
 

@@ -1,2 +1,2 @@
-export { TunnelsPopover, TunnelsButton, TunnelsButtonCompact } from './TunnelsPopover'
+export { TunnelsMenu } from './TunnelsMenu'
 export { ForwardPortDialog } from './ForwardPortDialog'

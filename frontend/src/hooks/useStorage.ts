@@ -1,30 +1,24 @@
-import { useQuery } from '@tanstack/react-query'
 import {
     fetchPVCs,
     fetchPVs,
     fetchStorageClasses,
     type PVCsResponse,
     type PVsResponse,
-    type StorageClassesResponse
+    type StorageClassesResponse,
 } from '@/api'
+import { useClusterQuery } from './useClusterQuery'
 
-export function usePVCs(namespace: string = 'default') {
-    return useQuery<PVCsResponse, Error>({
+export function usePVCs(namespace: string) {
+    return useClusterQuery<PVCsResponse>({
         queryKey: ['pvcs', namespace],
-        queryFn: () => fetchPVCs(namespace),
+        queryFn: (signal) => fetchPVCs(namespace, signal),
     })
 }
 
 export function usePVs() {
-    return useQuery<PVsResponse, Error>({
-        queryKey: ['pvs'],
-        queryFn: fetchPVs,
-    })
+    return useClusterQuery<PVsResponse>({ queryKey: ['pvs'], queryFn: fetchPVs })
 }
 
 export function useStorageClasses() {
-    return useQuery<StorageClassesResponse, Error>({
-        queryKey: ['storageclasses'],
-        queryFn: fetchStorageClasses,
-    })
+    return useClusterQuery<StorageClassesResponse>({ queryKey: ['storageclasses'], queryFn: fetchStorageClasses })
 }

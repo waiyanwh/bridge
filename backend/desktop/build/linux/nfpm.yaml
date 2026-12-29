@@ -1,0 +1,52 @@
+# Package description for the .deb, .rpm and Arch packages (nfpm format).
+# package.sh fills in the ${...} values and runs it from backend/desktop.
+name: "bridge-desktop"
+arch: "${GOARCH}"
+platform: "linux"
+version: "${PACKAGE_VERSION}"
+release: "1"
+section: "devel"
+priority: "optional"
+maintainer: "Bridge contributors <noreply@bridge.invalid>"
+description: |
+  Local-first Kubernetes dashboard.
+  Bridge runs on your machine with your own kubeconfig and cloud credentials.
+vendor: "Bridge"
+homepage: "https://github.com/waiyanwh/bridge"
+license: "MIT"
+
+contents:
+  - src: "${BINARY}"
+    dst: "/usr/bin/bridge-desktop"
+    file_info:
+      mode: 0755
+  - src: "./build/linux/bridge-desktop.desktop"
+    dst: "/usr/share/applications/bridge-desktop.desktop"
+  - src: "./build/linux/icons/16x16.png"
+    dst: "/usr/share/icons/hicolor/16x16/apps/bridge-desktop.png"
+  - src: "./build/linux/icons/32x32.png"
+    dst: "/usr/share/icons/hicolor/32x32/apps/bridge-desktop.png"
+  - src: "./build/linux/icons/48x48.png"
+    dst: "/usr/share/icons/hicolor/48x48/apps/bridge-desktop.png"
+  - src: "./build/linux/icons/64x64.png"
+    dst: "/usr/share/icons/hicolor/64x64/apps/bridge-desktop.png"
+  - src: "./build/linux/icons/128x128.png"
+    dst: "/usr/share/icons/hicolor/128x128/apps/bridge-desktop.png"
+  - src: "./build/linux/icons/256x256.png"
+    dst: "/usr/share/icons/hicolor/256x256/apps/bridge-desktop.png"
+  - src: "./build/linux/icons/512x512.png"
+    dst: "/usr/share/icons/hicolor/512x512/apps/bridge-desktop.png"
+
+# GTK 4 and WebKitGTK 6.0: Debian 13, Ubuntu 24.04, Fedora 40 and later.
+depends:
+  - libgtk-4-1
+  - libwebkitgtk-6.0-4
+overrides:
+  rpm:
+    depends:
+      - gtk4
+      - webkitgtk6.0
+  archlinux:
+    depends:
+      - gtk4
+      - webkitgtk-6.0

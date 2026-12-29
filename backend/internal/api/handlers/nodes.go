@@ -23,21 +23,26 @@ func NewNodeHandler(k8sService *k8s.Service) *NodeHandler {
 type ListNodesResponse struct {
 	Nodes []k8s.NodeInfo `json:"nodes"`
 	Count int            `json:"count"`
+	// PodCountsAvailable is false when pods could not be listed; the nodes then
+	// have no podCount.
+	PodCountsAvailable bool `json:"podCountsAvailable"`
+	// MetricsAvailable is false when the metrics API reported none of the
+	// nodes; the nodes then have no usage fields.
+	MetricsAvailable bool `json:"metricsAvailable"`
 }
 
 // ListNodes handles GET /api/v1/nodes
 func (h *NodeHandler) ListNodes(c *gin.Context) {
-	nodes, err := h.k8sService.ListNodes(c.Request.Context())
+	list, err := h.k8sService.ListNodes(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
 	c.JSON(http.StatusOK, ListNodesResponse{
-		Nodes: nodes,
-		Count: len(nodes),
+		Nodes:              list.Nodes,
+		Count:              len(list.Nodes),
+		PodCountsAvailable: list.PodCountsAvailable,
+		MetricsAvailable:   list.MetricsAvailable,
 	})
 }

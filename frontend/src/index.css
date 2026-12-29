@@ -1,156 +1,438 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-/* ============================================
-   MULTI-THEME SYSTEM - CSS Variables
-   ============================================ */
-
-/* 1. LIGHT MODE (Clean & High Contrast) */
-.theme-light {
-  --bg-primary: #ffffff;      /* White */
-  --bg-secondary: #f4f4f5;    /* Zinc-100 */
-  --bg-tertiary: #e4e4e7;     /* Zinc-200 */
-  --text-primary: #18181b;    /* Zinc-900 */
-  --text-secondary: #71717a;  /* Zinc-500 */
-  --border-color: #e4e4e7;    /* Zinc-200 */
-  --accent-primary: #2563eb;  /* Blue-600 */
-}
-
-/* 2. DARK MODE (Standard Neutral) */
-.theme-dark {
-  --bg-primary: #0a0a0a;      /* Neutral-950 */
-  --bg-secondary: #171717;    /* Neutral-900 */
-  --bg-tertiary: #262626;     /* Neutral-800 */
-  --text-primary: #fafafa;    /* Neutral-50 */
-  --text-secondary: #a3a3a3;  /* Neutral-400 */
-  --border-color: #262626;    /* Neutral-800 */
-  --accent-primary: #3b82f6;  /* Blue-500 */
-}
-
-/* 3. BRIDGE THEME (The "Pro" Default - Deep Slate) */
-.theme-bridge {
-  --bg-primary: #0f172a;      /* Slate-900 */
-  --bg-secondary: #1e293b;    /* Slate-800 */
-  --bg-tertiary: #334155;     /* Slate-700 */
-  --text-primary: #f8fafc;    /* Slate-50 */
-  --text-secondary: #94a3b8;  /* Slate-400 */
-  --border-color: #334155;    /* Slate-700 */
-  --accent-primary: #6366f1;  /* Indigo-500 */
-}
-
-/* ============================================
-   SHADCN/UI Variable Mapping
-   Maps existing shadcn variables to our theme system
-   ============================================ */
 @layer base {
-  :root {
-    --radius: 0.5rem;
-  }
-
-  /* Light theme - shadcn variable mapping */
+  :root,
   .theme-light {
-    --background: 0 0% 100%;
-    --foreground: 240 10% 4%;
-    --card: 0 0% 96%;
-    --card-foreground: 240 10% 4%;
+    color-scheme: light;
+    --radius: 0.625rem;
+    --background: 220 20% 98%;
+    --foreground: 222 30% 10%;
+    --surface: 0 0% 100%;
+    --surface-raised: 0 0% 100%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 30% 10%;
     --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 4%;
-    --primary: 221 83% 53%;
+    --popover-foreground: 222 30% 10%;
+    --primary: 239 72% 52%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 240 5% 90%;
-    --secondary-foreground: 240 6% 10%;
-    --muted: 240 5% 96%;
-    --muted-foreground: 240 4% 46%;
-    --accent: 240 5% 90%;
-    --accent-foreground: 240 6% 10%;
-    --destructive: 0 84% 60%;
+    --secondary: 220 18% 94%;
+    --secondary-foreground: 222 22% 18%;
+    --muted: 220 18% 94%;
+    --muted-foreground: 220 9% 42%;
+    --accent: 235 30% 93%;
+    --accent-foreground: 239 54% 35%;
+    --destructive: 0 72% 48%;
     --destructive-foreground: 0 0% 100%;
-    --border: 240 6% 90%;
-    --input: 240 6% 90%;
-    --ring: 221 83% 53%;
+    --border: 220 16% 86%;
+    --input: 220 16% 82%;
+    --ring: 239 72% 52%;
+    /* Dark enough to be read as text (4.5:1) on white and on their own 10% tint, as badges use them. */
+    --status-success: 155 64% 28%;
+    --status-warning: 36 88% 31%;
+    --status-danger: 0 72% 45%;
+    --status-info: 205 76% 37%;
+    --status-neutral: 220 9% 42%;
+    /* Categorical colours for telling sources apart (pods in a merged log). They carry no meaning. */
+    --series-1: 221 70% 45%;
+    --series-2: 280 55% 48%;
+    --series-3: 330 65% 42%;
+    --series-4: 190 80% 30%;
+    --series-5: 28 85% 36%;
+    --series-6: 160 70% 27%;
+
+    /* Motion. One vocabulary for the whole app; see the "Motion" section at the end of this file. */
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --press-duration: 160ms;
+    --popover-in: 160ms;
+    --popover-out: 110ms;
+    --dialog-in: 200ms;
+    --dialog-out: 150ms;
+    --sheet-in: 320ms;
+    --sheet-out: 240ms;
   }
 
-  /* Dark theme - shadcn variable mapping */
   .theme-dark {
-    --background: 0 0% 4%;
-    --foreground: 0 0% 98%;
-    --card: 0 0% 9%;
-    --card-foreground: 0 0% 98%;
-    --popover: 0 0% 9%;
-    --popover-foreground: 0 0% 98%;
-    --primary: 217 91% 60%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 0 0% 15%;
-    --secondary-foreground: 0 0% 98%;
-    --muted: 0 0% 15%;
-    --muted-foreground: 0 0% 64%;
-    --accent: 0 0% 15%;
-    --accent-foreground: 0 0% 98%;
-    --destructive: 0 63% 50%;
+    color-scheme: dark;
+    --background: 224 28% 7%;
+    --foreground: 220 18% 94%;
+    --surface: 223 24% 10%;
+    --surface-raised: 222 22% 13%;
+    --card: 223 24% 10%;
+    --card-foreground: 220 18% 94%;
+    --popover: 222 22% 13%;
+    --popover-foreground: 220 18% 94%;
+    --primary: 239 84% 72%;
+    --primary-foreground: 224 30% 8%;
+    --secondary: 222 18% 17%;
+    --secondary-foreground: 220 18% 94%;
+    --muted: 222 18% 17%;
+    --muted-foreground: 218 11% 65%;
+    --accent: 235 25% 20%;
+    --accent-foreground: 235 90% 86%;
+    --destructive: 0 68% 58%;
     --destructive-foreground: 0 0% 100%;
-    --border: 0 0% 15%;
-    --input: 0 0% 15%;
-    --ring: 217 91% 60%;
+    --border: 222 16% 22%;
+    --input: 222 16% 26%;
+    --ring: 239 84% 72%;
+    --status-success: 154 62% 50%;
+    --status-warning: 39 92% 56%;
+    --status-danger: 0 77% 66%;
+    --status-info: 204 90% 62%;
+    --status-neutral: 218 11% 65%;
+    --series-1: 217 90% 72%;
+    --series-2: 270 85% 78%;
+    --series-3: 330 85% 76%;
+    --series-4: 187 80% 60%;
+    --series-5: 30 95% 66%;
+    --series-6: 160 60% 58%;
   }
 
-  /* Bridge theme - shadcn variable mapping */
-  .theme-bridge {
-    --background: 222 47% 11%;
-    --foreground: 210 40% 98%;
-    --card: 217 33% 17%;
-    --card-foreground: 210 40% 98%;
-    --popover: 217 33% 17%;
-    --popover-foreground: 210 40% 98%;
-    --primary: 239 84% 67%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 217 19% 27%;
-    --secondary-foreground: 210 40% 98%;
-    --muted: 217 19% 27%;
-    --muted-foreground: 215 20% 65%;
-    --accent: 217 19% 27%;
-    --accent-foreground: 210 40% 98%;
-    --destructive: 0 63% 50%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 217 19% 27%;
-    --input: 217 19% 27%;
-    --ring: 239 84% 67%;
-  }
-}
-
-@layer base {
   * {
     @apply border-border;
   }
 
+  /* A theme switch is instant: without this, elements with colour transitions fade at their own speeds. */
+  html[data-theme-switching] *,
+  html[data-theme-switching] *::before,
+  html[data-theme-switching] *::after {
+    transition: none !important;
+  }
+
+  html {
+    min-width: 320px;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground antialiased;
+    min-height: 100dvh;
     font-feature-settings: "rlig" 1, "calt" 1;
+    /* The app shell scrolls its own regions; the page itself never does. */
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  /* No 300ms double-tap delay on anything pressable. */
+  a,
+  button,
+  input,
+  label,
+  select,
+  summary,
+  textarea,
+  [role="button"],
+  [role="tab"],
+  [role="option"],
+  [role="menuitem"] {
+    touch-action: manipulation;
+  }
+
+  /* Numbers in tables and counters keep their width while they update. */
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.2);
   }
 }
 
-/* React Flow Customizations */
-.react-flow__node {
-  cursor: pointer;
+@layer components {
+  .operator-panel {
+    @apply rounded-lg border bg-surface text-foreground;
+  }
+
+  .operator-panel-raised {
+    @apply rounded-lg border bg-surface-raised text-foreground shadow-lg;
+  }
+
+  .resource-identifier {
+    @apply font-mono text-sm;
+  }
+
+  .page-title {
+    @apply text-xl font-semibold leading-tight tracking-tight sm:text-2xl;
+  }
+
+  .page-description {
+    @apply mt-1 max-w-3xl text-sm leading-5 text-muted-foreground;
+  }
 }
 
-/* Custom scrollbar - uses theme colors */
+html[data-table-density="compact"] table th,
+html[data-table-density="compact"] table td {
+  height: 2.125rem;
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+/* Log output can be thousands of lines; let the browser skip the ones that are off screen. */
+.log-line {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 1.25rem;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: hsl(var(--background));
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: hsl(var(--muted));
-  border-radius: 4px;
+  background: hsl(var(--muted-foreground) / 0.35);
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--muted-foreground));
+  background: hsl(var(--muted-foreground) / 0.55);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Touch screens: comfortable targets and no zoom-on-focus. Mouse users keep the dense layout. */
+@media (pointer: coarse) {
+  /* A switch keeps its shape: it has an invisible, larger hit area instead (see ui/switch.tsx). */
+  button:where(:not([role="switch"])),
+  [role="button"],
+  [role="combobox"],
+  [role="tab"],
+  nav a[href],
+  input:where(:not([type="checkbox"], [type="radio"])) {
+    min-height: 2.75rem;
+  }
+
+  button[aria-label]:where(:not([role="switch"], [class*="w-full"])) {
+    min-width: 2.75rem;
+  }
+
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-translucent] {
+    background: hsl(var(--background)) !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  .theme-light,
+  .theme-dark {
+    --border: 220 12% 45%;
+    --input: 220 12% 40%;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Motion
+ *
+ * Rules this app follows:
+ *  - Only opacity, scale and translate animate. Nothing animates layout.
+ *  - Enter/exit use CSS transitions, never keyframes, so a surface that is
+ *    reopened while it is closing reverses from where it is instead of jumping.
+ *  - Exits are faster than entrances. Nothing uses ease-in.
+ *  - Popovers grow from their trigger; dialogs from their own centre.
+ *  - Keyboard-driven and high-frequency UI (command palette, tabs, sidebar
+ *    navigation, table rows, route changes) does not animate at all.
+ *
+ * How exits work: Radix keeps a closing element mounted only while a CSS
+ * *animation* is running on it. `presence-hold` is an animation that changes
+ * nothing visible; it exists to keep the element mounted for exactly as long
+ * as the transition that is doing the real work.
+ * ------------------------------------------------------------------------- */
+
+@property --presence-hold {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@keyframes presence-hold {
+  from { --presence-hold: 0; }
+  to { --presence-hold: 1; }
+}
+
+/* Backdrop behind dialogs and sheets. Timing follows --motion-in / --motion-out when a surface sets them. */
+.motion-overlay {
+  opacity: 1;
+  transition: opacity var(--motion-in, var(--dialog-in)) var(--ease-out);
+}
+
+.motion-overlay[data-state="closed"] {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: var(--motion-out, var(--dialog-out));
+  animation: presence-hold var(--motion-out, var(--dialog-out)) linear;
+}
+
+/* Centred dialogs. */
+.motion-dialog {
+  opacity: 1;
+  scale: 1;
+  transition:
+    opacity var(--dialog-in) var(--ease-out),
+    scale var(--dialog-in) var(--ease-out);
+}
+
+.motion-dialog[data-state="closed"] {
+  opacity: 0;
+  scale: 0.96;
+  pointer-events: none;
+  transition-duration: var(--dialog-out);
+  animation: presence-hold var(--dialog-out) linear;
+}
+
+/* Popovers, menus and selects. The component sets transform-origin to its trigger. */
+.motion-popover {
+  opacity: 1;
+  scale: 1;
+  transition:
+    opacity var(--popover-in) var(--ease-out),
+    scale var(--popover-in) var(--ease-out);
+}
+
+.motion-popover[data-state="closed"] {
+  opacity: 0;
+  scale: 0.97;
+  pointer-events: none;
+  transition-duration: var(--popover-out);
+  animation: presence-hold var(--popover-out) linear;
+}
+
+/* Tooltips animate only after the hover delay. Moving between adjacent triggers swaps them instantly. */
+.motion-tooltip[data-state="delayed-open"] {
+  opacity: 1;
+  scale: 1;
+  transition:
+    opacity 150ms var(--ease-out),
+    scale 150ms var(--ease-out);
+}
+
+/* Side sheets. */
+.motion-sheet {
+  translate: 0 0;
+  transition: translate var(--sheet-in) var(--ease-drawer);
+}
+
+.motion-sheet[data-state="closed"] {
+  pointer-events: none;
+  transition-duration: var(--sheet-out);
+  animation: presence-hold var(--sheet-out) linear;
+}
+
+.motion-sheet[data-side="right"][data-state="closed"] { translate: 100% 0; }
+.motion-sheet[data-side="left"][data-state="closed"] { translate: -100% 0; }
+.motion-sheet[data-side="top"][data-state="closed"] { translate: 0 -100%; }
+.motion-sheet[data-side="bottom"][data-state="closed"] { translate: 0 100%; }
+
+/* Where each surface starts from when it mounts. Browsers without @starting-style show it instantly. */
+@starting-style {
+  .motion-overlay[data-state="open"] { opacity: 0; }
+  .motion-dialog[data-state="open"] { opacity: 0; scale: 0.96; }
+  .motion-popover[data-state="open"] { opacity: 0; scale: 0.97; }
+  .motion-tooltip[data-state="delayed-open"] { opacity: 0; scale: 0.97; }
+  .motion-sheet[data-side="right"][data-state="open"] { translate: 100% 0; }
+  .motion-sheet[data-side="left"][data-state="open"] { translate: -100% 0; }
+  .motion-sheet[data-side="top"][data-state="open"] { translate: 0 -100%; }
+  .motion-sheet[data-side="bottom"][data-state="open"] { translate: 0 100%; }
+}
+
+/* Pressable controls answer the pointer immediately. */
+.motion-press {
+  transition:
+    scale var(--press-duration) var(--ease-out),
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    opacity 150ms var(--ease-out);
+}
+
+.motion-press:active:not(:disabled) {
+  scale: 0.97;
+}
+
+/*
+ * Desktop app. The native shell marks the document (data-shell on <html>) before
+ * first paint, so none of this changes layout after load.
+ *
+ * In a native window, dragging across the sidebar or a toolbar should not select
+ * its labels the way it would on a web page. Content stays selectable: names,
+ * values, logs and YAML are things people copy. That includes page headers and
+ * breadcrumbs, which are a `header` and a `nav` inside `main`.
+ *
+ * No specificity of its own, so a button that shows content (a table row) opts
+ * out with `select-text`.
+ */
+:where(html[data-shell="desktop"] :is(aside, nav:not(main *), header:not(main *), [role="tablist"], [role="menu"], button, label, summary)) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Dragging a link or an icon out of an app window is a browser habit, not an app one. */
+html[data-shell="desktop"] :is(a, img, svg) {
+  -webkit-user-drag: none;
+}
+
+/*
+ * Reduced motion: keep the fades that explain what appeared or went away,
+ * remove the movement. Spinners keep spinning; they are status, not decoration.
+ */
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+  }
+
+  .motion-dialog,
+  .motion-popover,
+  .motion-tooltip,
+  .motion-press,
+  .motion-press:active:not(:disabled) {
+    scale: 1 !important;
+  }
+
+  .motion-sheet {
+    translate: 0 0 !important;
+    opacity: 1;
+    transition: opacity 150ms linear;
+  }
+
+  .motion-sheet[data-state="closed"] {
+    opacity: 0;
+    transition-duration: 120ms;
+    animation-duration: 120ms;
+  }
+
+  @starting-style {
+    .motion-sheet[data-state="open"] { opacity: 0; }
+  }
 }

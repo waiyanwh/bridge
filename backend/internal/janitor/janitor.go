@@ -2,49 +2,67 @@ package janitor
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/waiyan/bridge/internal/k8s"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 )
 
 const (
 	// LabelManagedBy is the label used to identify Bridge-managed resources
-	LabelManagedBy = "app.kubernetes.io/managed-by"
+	LabelManagedBy = k8s.LabelManagedBy
 	// ManagedByBridge is the value for the managed-by label
-	ManagedByBridge = "bridge"
+	ManagedByBridge = k8s.ManagedByBridge
 	// AnnotationExpiresAt is the annotation used to store expiration time
-	AnnotationExpiresAt = "bridge.io/expires-at"
+	AnnotationExpiresAt = k8s.AnnotationExpiresAt
+
+	// cleanupTimeout bounds one cleanup pass so a hung API call cannot stall
+	// the janitor forever.
+	cleanupTimeout = 2 * time.Minute
 )
 
 // Janitor periodically cleans up expired Bridge access resources
 type Janitor struct {
 	k8sService *k8s.Service
 	interval   time.Duration
-	stopCh     chan struct{}
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	startOnce sync.Once
+	stopOnce  sync.Once
 }
 
 // New creates a new Janitor instance
 func New(k8sService *k8s.Service, interval time.Duration) *Janitor {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Janitor{
 		k8sService: k8sService,
 		interval:   interval,
-		stopCh:     make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 }
 
-// Start begins the cleanup loop in a goroutine
+// Start begins the cleanup loop in a goroutine. Calling it again has no effect.
 func (j *Janitor) Start() {
-	go j.run()
-	log.Printf("[Janitor] Started with cleanup interval of %s", j.interval)
+	j.startOnce.Do(func() {
+		go j.run()
+		log.Printf("[Janitor] Started with cleanup interval of %s", j.interval)
+	})
 }
 
-// Stop signals the janitor to stop
+// Stop signals the janitor to stop and cancels a cleanup pass that is in
+// progress. It is safe to call more than once and before Start.
 func (j *Janitor) Stop() {
-	close(j.stopCh)
-	log.Println("[Janitor] Stopped")
+	j.stopOnce.Do(func() {
+		j.cancel()
+		log.Println("[Janitor] Stopped")
+	})
 }
 
 func (j *Janitor) run() {
@@ -58,20 +76,46 @@ func (j *Janitor) run() {
 		select {
 		case <-ticker.C:
 			j.cleanup()
-		case <-j.stopCh:
+		case <-j.ctx.Done():
 			return
 		}
 	}
 }
 
 func (j *Janitor) cleanup() {
-	ctx := context.Background()
-	clientset, err := j.k8sService.GetClientset()
+	if j.ctx.Err() != nil {
+		return
+	}
+
+	// One connection for the whole pass: the grants that are deleted must be
+	// in the cluster they were listed from, even if the active context is
+	// switched while the pass is running.
+	active, err := j.k8sService.ActiveClient(j.ctx)
 	if err != nil {
 		log.Printf("[Janitor] Client not ready, skipping cleanup: %v", err)
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(j.ctx, cleanupTimeout)
+	defer cancel()
+
+	cleanedUp, err := CleanupExpired(ctx, active.Clientset, time.Now())
+	if err != nil {
+		log.Printf("[Janitor] Cleanup in context %q incomplete: %v", active.Context, err)
+	}
+	if cleanedUp > 0 {
+		log.Printf("[Janitor] Cleaned up %d expired access(es) in context %q", cleanedUp, active.Context)
+	}
+}
+
+// CleanupExpired revokes every Bridge access grant in the cluster behind
+// clientset whose bridge.io/expires-at annotation is in the past, and returns
+// how many grants were removed completely.
+//
+// A grant is only removed when its expiry is present and parses as RFC 3339:
+// a missing annotation means permanent access, and an unreadable one is
+// reported and left alone rather than guessed at.
+func CleanupExpired(ctx context.Context, clientset kubernetes.Interface, now time.Time) (int, error) {
 	// List all ServiceAccounts with Bridge label across all namespaces
 	labelSelector := LabelManagedBy + "=" + ManagedByBridge
 
@@ -79,18 +123,23 @@ func (j *Janitor) cleanup() {
 		LabelSelector: labelSelector,
 	})
 	if err != nil {
-		log.Printf("[Janitor] Error listing ServiceAccounts: %v", err)
-		return
+		return 0, fmt.Errorf("listing ServiceAccounts: %w", err)
 	}
 
-	now := time.Now()
 	cleanedUp := 0
+	failed := 0
 
 	for _, sa := range saList.Items {
-		// Check for expires-at annotation
-		if sa.Annotations == nil {
+		if ctx.Err() != nil {
+			return cleanedUp, ctx.Err()
+		}
+
+		// The label selector is applied by the API server; check again so a
+		// misbehaving server or proxy cannot widen what gets deleted.
+		if !k8s.IsBridgeManaged(sa.Labels) {
 			continue
 		}
+
 		expiresAtStr, ok := sa.Annotations[AnnotationExpiresAt]
 		if !ok || expiresAtStr == "" {
 			continue // No expiration, skip
@@ -99,7 +148,7 @@ func (j *Janitor) cleanup() {
 		// Parse expiration time
 		expiresAt, err := time.Parse(time.RFC3339, expiresAtStr)
 		if err != nil {
-			log.Printf("[Janitor] Invalid expires-at annotation for %s/%s: %v", sa.Namespace, sa.Name, err)
+			log.Printf("[Janitor] Invalid expires-at annotation for %s/%s, leaving it alone: %v", sa.Namespace, sa.Name, err)
 			continue
 		}
 
@@ -108,57 +157,29 @@ func (j *Janitor) cleanup() {
 			continue // Not expired yet
 		}
 
-		// Expired! Clean up resources
-		log.Printf("[Janitor] Cleaning up expired access for %s (expired at %s)", sa.Name, expiresAtStr)
-		j.revokeAccess(ctx, sa.Namespace, sa.Name)
+		// Grants are named <base>-sa. Anything else was not created as a
+		// grant, and its related object names cannot be derived.
+		if !strings.HasSuffix(sa.Name, "-sa") {
+			log.Printf("[Janitor] Expired ServiceAccount %s/%s is not named like a Bridge grant, leaving it alone", sa.Namespace, sa.Name)
+			continue
+		}
+
+		log.Printf("[Janitor] Cleaning up expired access for %s/%s (expired at %s)", sa.Namespace, sa.Name, expiresAtStr)
+		_, errs := k8s.RevokeAccessGrant(ctx, clientset, sa.Namespace, k8s.AccessBaseName(sa.Name))
+		if len(errs) > 0 {
+			// The ServiceAccount is still there (it goes last), so the next
+			// pass finds this grant again and retries.
+			failed++
+			for _, err := range errs {
+				log.Printf("[Janitor] Error cleaning up %s/%s: %v", sa.Namespace, sa.Name, err)
+			}
+			continue
+		}
 		cleanedUp++
 	}
 
-	if cleanedUp > 0 {
-		log.Printf("[Janitor] Cleaned up %d expired access(es)", cleanedUp)
+	if failed > 0 {
+		return cleanedUp, fmt.Errorf("%d expired access grant(s) could not be removed completely", failed)
 	}
-}
-
-func (j *Janitor) revokeAccess(ctx context.Context, namespace, saName string) {
-	clientset, err := j.k8sService.GetClientset()
-	if err != nil {
-		log.Printf("[Janitor] Client not ready, cannot revoke access: %v", err)
-		return
-	}
-
-	// Derive resource names from SA name
-	baseName := strings.TrimSuffix(saName, "-sa")
-	roleName := baseName + "-role"
-	bindingName := baseName + "-binding"
-	secretName := baseName + "-token"
-
-	// Delete Secret (ignore not found errors)
-	if err := clientset.CoreV1().Secrets(namespace).Delete(ctx, secretName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			log.Printf("[Janitor] Error deleting Secret %s/%s: %v", namespace, secretName, err)
-		}
-	}
-
-	// Delete RoleBinding
-	if err := clientset.RbacV1().RoleBindings(namespace).Delete(ctx, bindingName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			log.Printf("[Janitor] Error deleting RoleBinding %s/%s: %v", namespace, bindingName, err)
-		}
-	}
-
-	// Delete Role
-	if err := clientset.RbacV1().Roles(namespace).Delete(ctx, roleName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			log.Printf("[Janitor] Error deleting Role %s/%s: %v", namespace, roleName, err)
-		}
-	}
-
-	// Delete ServiceAccount
-	if err := clientset.CoreV1().ServiceAccounts(namespace).Delete(ctx, saName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			log.Printf("[Janitor] Error deleting ServiceAccount %s/%s: %v", namespace, saName, err)
-		}
-	}
-
-	log.Printf("[Janitor] Successfully cleaned up resources for %s/%s", namespace, saName)
+	return cleanedUp, nil
 }

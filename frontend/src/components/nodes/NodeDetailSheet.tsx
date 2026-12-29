@@ -1,342 +1,279 @@
-import { useState } from 'react'
-import { Server, Tag, Shield, HardDrive, RefreshCw } from 'lucide-react'
-import {
-    Sheet,
-    SheetContent,
-    SheetHeader,
-    SheetTitle,
-} from '@/components/ui/sheet'
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
-import { Badge } from '@/components/ui/badge'
+import { useMemo } from 'react'
+import { Box, Server } from 'lucide-react'
+import { POD_NOUN, PodDetailSheet, podColumnsAllNamespaces, podKey, podRowLabel, podSearchText } from '@/components/pods'
+import { ResourceSheet, SheetSections, type ResourceSheetTab } from '@/components/resource'
+import { DataTable, type Column } from '@/components/ui/data-table'
+import { DetailItem, DetailList, DetailSection, KeyValueList } from '@/components/ui/detail'
 import { Progress } from '@/components/ui/progress'
-import {
-    Table,
-    TableBody,
-    TableCell,
-    TableHead,
-    TableHeader,
-    TableRow,
-} from '@/components/ui/table'
 import { StatusDot } from '@/components/ui/status-dot'
-import { useQueryClient } from '@tanstack/react-query'
-import type { NodeInfo } from '@/types'
+import { useDetailSelection, usePods } from '@/hooks'
+import { formatCount, formatNumber } from '@/lib/format'
+import { usageTone } from '@/lib/status'
+import type { NodeCondition, NodeInfo, NodeTaint, Pod } from '@/types'
+import { USAGE_BAR } from './nodeColumns'
+import { conditionTone, cpuUsage, formatCores, formatMemory, memoryUsage, nodeRoles, nodeStatus, podUsagePercent, taintText, type NodeUsage } from './nodeInfo'
 
 interface NodeDetailSheetProps {
     node: NodeInfo | null
     open: boolean
     onOpenChange: (open: boolean) => void
+    /** The node has left the cluster. */
+    isGone?: boolean
 }
 
-function getNodeStatusType(status: string): 'success' | 'error' | 'warning' | 'default' {
-    if (status === 'Ready') return 'success'
-    if (status === 'NotReady') return 'error'
-    return 'default'
-}
+const TAINT_NOUN = { one: 'taint', other: 'taints' }
 
-function getConditionStatusType(status: string): 'success' | 'error' | 'warning' | 'default' {
-    if (status === 'True') return 'success'
-    if (status === 'False') return 'error'
-    return 'warning'
-}
-
-function formatBytes(bytes: number): string {
-    if (bytes >= 1024 * 1024 * 1024) {
-        return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
-    }
-    if (bytes >= 1024 * 1024) {
-        return `${(bytes / (1024 * 1024)).toFixed(0)} MB`
-    }
-    return `${(bytes / 1024).toFixed(0)} KB`
-}
-
-function formatCPU(millicores: number): string {
-    if (millicores >= 1000) {
-        return `${(millicores / 1000).toFixed(1)} cores`
-    }
-    return `${millicores}m`
-}
-
-export function NodeDetailSheet({ node, open, onOpenChange }: NodeDetailSheetProps) {
-    const [activeTab, setActiveTab] = useState('overview')
-    const queryClient = useQueryClient()
-
+export function NodeDetailSheet({ node, open, onOpenChange, isGone = false }: NodeDetailSheetProps) {
     if (!node) return null
+    const status = nodeStatus(node)
 
-    const handleYamlSuccess = () => {
-        queryClient.invalidateQueries({ queryKey: ['nodes'] })
+    const tabs: ResourceSheetTab[] = [
+        { value: 'overview', label: 'Overview', content: <NodeOverview node={node} /> },
+        {
+            value: 'pods',
+            label: 'Pods',
+            // Mounted only while the tab is shown, so the cluster-wide pod list is not requested before then.
+            content: <NodePods nodeName={node.name} enabled={open && !isGone} isGone={isGone} />,
+        },
+    ]
+
+    return (
+        <ResourceSheet
+            open={open}
+            onOpenChange={onOpenChange}
+            kind="Node"
+            icon={Server}
+            name={node.name}
+            status={<StatusDot tone={status.tone} label={status.label} />}
+            yaml={{ resourceType: 'nodes' }}
+            isGone={isGone}
+            tabs={tabs}
+        />
+    )
+}
+
+function NodeOverview({ node }: { node: NodeInfo }) {
+    const roles = nodeRoles(node)
+    const podPercent = podUsagePercent(node)
+    const cpu = cpuUsage(node)
+    const memory = memoryUsage(node)
+
+    return (
+        <SheetSections>
+            <DetailSection title="Details">
+                <DetailList>
+                    <DetailItem label="Roles">{roles.join(', ')}</DetailItem>
+                    <DetailItem label="Scheduling">
+                        {node.unschedulable ? 'Disabled: the node is cordoned and takes no new pods' : 'Enabled'}
+                    </DetailItem>
+                    <DetailItem label="Kubelet" mono>{node.version}</DetailItem>
+                    <DetailItem label="Age">{node.age}</DetailItem>
+                </DetailList>
+            </DetailSection>
+
+            <DetailSection title="Conditions">
+                {node.conditions.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">The node reports no conditions.</p>
+                ) : (
+                    <ul className="divide-y rounded-lg border bg-surface">
+                        {node.conditions.map((condition) => <ConditionRow key={condition.type} condition={condition} />)}
+                    </ul>
+                )}
+            </DetailSection>
+
+            <DetailSection title="Capacity">
+                <DetailList>
+                    <DetailItem label="CPU">
+                        <Allocatable
+                            allocatable={`${formatCores(node.cpuAllocatable)} cores`}
+                            capacity={formatCores(node.cpuCapacity)}
+                            reserved={`${formatCores(Math.max(0, node.cpuCapacity - node.cpuAllocatable))} cores`}
+                        />
+                        {cpu ? <Usage usage={cpu} label="Share of the CPU in use" /> : null}
+                    </DetailItem>
+                    <DetailItem label="Memory">
+                        <Allocatable
+                            allocatable={formatMemory(node.memoryAllocatable)}
+                            capacity={formatMemory(node.memoryCapacity)}
+                            reserved={formatMemory(Math.max(0, node.memoryCapacity - node.memoryAllocatable))}
+                        />
+                        {memory ? <Usage usage={memory} label="Share of the memory in use" /> : null}
+                    </DetailItem>
+                    <DetailItem label="Pods">
+                        <div className="tabular-nums">
+                            {node.podCount === undefined
+                                ? `Count not available, ${formatNumber(node.podsAllocatable)} allowed`
+                                : `${formatNumber(node.podCount)} of ${formatNumber(node.podsAllocatable)} allowed`}
+                            {podPercent === null ? null : <span className="text-muted-foreground"> ({podPercent}%)</span>}
+                        </div>
+                        {podPercent === null ? null : <UsageBar percent={podPercent} label="Share of the pod limit in use" />}
+                    </DetailItem>
+                </DetailList>
+                <p className="text-xs text-muted-foreground">
+                    Allocatable is what pods can request; the rest is kept for the system.
+                    {node.podCount === undefined ? null : ' Finished pods are not counted: they no longer take up room.'}
+                    {cpu && memory ? null : ' Live usage is missing because metrics-server is not installed, has no figures for this node, or is not open to your access.'}
+                </p>
+            </DetailSection>
+
+            <DetailSection title="System">
+                <DetailList>
+                    <DetailItem label="Operating system">{node.osImage}</DetailItem>
+                    <DetailItem label="Architecture" mono>{node.architecture}</DetailItem>
+                    <DetailItem label="Kernel" mono>{node.kernelVersion}</DetailItem>
+                    <DetailItem label="Container runtime" mono>{node.containerRuntime}</DetailItem>
+                </DetailList>
+            </DetailSection>
+
+            <DetailSection
+                title="Taints"
+                action={node.taints.length > 0
+                    ? <span className="text-xs text-muted-foreground">{formatCount(node.taints.length, TAINT_NOUN)}</span>
+                    : undefined}
+            >
+                <TaintList taints={node.taints} />
+            </DetailSection>
+
+            <DetailSection title="Labels">
+                <KeyValueList entries={node.labels} />
+            </DetailSection>
+
+            <DetailSection title="Annotations">
+                <KeyValueList entries={node.annotations} />
+            </DetailSection>
+        </SheetSections>
+    )
+}
+
+function Allocatable({ allocatable, capacity, reserved }: { allocatable: string; capacity: string; reserved: string }) {
+    return (
+        <span className="tabular-nums">
+            {allocatable} allocatable of {capacity}
+            <span className="text-muted-foreground"> · {reserved} reserved for the system</span>
+        </span>
+    )
+}
+
+function UsageBar({ percent, label }: { percent: number; label: string }) {
+    return (
+        <Progress
+            value={Math.min(100, percent)}
+            label={label}
+            className="mt-1.5 h-1.5 max-w-xs"
+            indicatorClassName={USAGE_BAR[usageTone(percent)]}
+        />
+    )
+}
+
+/** What the node uses right now, under what it can provide. */
+function Usage({ usage, label }: { usage: NodeUsage; label: string }) {
+    return (
+        <>
+            <div className="mt-1 tabular-nums">
+                {usage.text}
+                <span className="text-muted-foreground"> ({usage.percent}%)</span>
+            </div>
+            <UsageBar percent={usage.percent} label={label} />
+        </>
+    )
+}
+
+function ConditionRow({ condition }: { condition: NodeCondition }) {
+    return (
+        <li className="px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3">
+                <span className="min-w-0 truncate text-sm font-medium" title={condition.type}>{condition.type}</span>
+                <StatusDot tone={conditionTone(condition)} label={condition.status || 'Unknown'} className="shrink-0" />
+            </div>
+            {condition.reason || condition.message ? (
+                <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {condition.reason ? <span className="font-mono">{condition.reason}</span> : null}
+                    {condition.reason && condition.message ? ': ' : null}
+                    {condition.message}
+                </p>
+            ) : null}
+        </li>
+    )
+}
+
+/**
+ * Taints in kubectl notation, `key=value:Effect`. Looks like `KeyValueList`, which cannot be used
+ * here: a node may carry the same key twice with different effects, and a taint may have no value.
+ */
+function TaintList({ taints }: { taints: NodeTaint[] }) {
+    if (taints.length === 0) {
+        return <p className="text-sm text-muted-foreground">None: any pod may be scheduled here.</p>
+    }
+    return (
+        <ul className="flex flex-wrap gap-1.5">
+            {taints.map((taint) => (
+                <li
+                    key={`${taint.key}:${taint.effect}`}
+                    title={taintText(taint)}
+                    className="max-w-full rounded-md border bg-muted/50 px-2 py-0.5 font-mono text-xs [overflow-wrap:anywhere] sm:truncate"
+                >
+                    <span className="text-muted-foreground">{taint.key}</span>
+                    <span className="text-foreground">{taint.value ? `=${taint.value}` : ''}:{taint.effect}</span>
+                </li>
+            ))}
+        </ul>
+    )
+}
+
+// The node column would repeat the same name on every row. A sheet is narrower than a page, so the
+// count and the age give way one tier earlier and the namespace gets a larger share.
+const NODE_POD_COLUMNS = podColumnsAllNamespaces
+    .filter((column) => column.key !== 'node')
+    .map((column): Column<Pod> => {
+        if (column.key === 'restarts' || column.key === 'age') return { ...column, hideBelow: 'md' }
+        if (column.key === 'namespace') return { ...column, width: '23%' }
+        return column
+    })
+
+interface NodePodsProps {
+    nodeName: string
+    enabled: boolean
+    isGone: boolean
+}
+
+function NodePods({ nodeName, enabled, isGone }: NodePodsProps) {
+    // Pods are listed per namespace by the API; the pods of one node are picked out of the cluster-wide list.
+    const query = usePods('', { enabled })
+    const all = query.data?.pods
+    const pods = useMemo(() => all?.filter((pod) => pod.node === nodeName), [all, nodeName])
+    const selection = useDetailSelection(pods, podKey)
+
+    // Never loaded and nothing left to ask for: a skeleton would wait forever.
+    if (isGone && pods === undefined) {
+        return <p className="text-sm text-muted-foreground">The node left the cluster before its pods were loaded.</p>
     }
 
     return (
-        <Sheet open={open} onOpenChange={onOpenChange}>
-            <SheetContent side="right" className="flex w-[700px] flex-col p-0 sm:max-w-[700px]">
-                {/* Header */}
-                <SheetHeader
-                    className="border-b border-border px-6 py-4"
-                    resourceKind="nodes"
-                    resourceName={node.name}
-                    namespace=""
-                    onYamlSuccess={handleYamlSuccess}
-                >
-                    <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                            <Server className="h-5 w-5 text-muted-foreground" />
-                            <div>
-                                <SheetTitle className="font-mono text-base">
-                                    {node.name}
-                                </SheetTitle>
-                                <p className="text-xs text-muted-foreground">
-                                    {node.role} • {node.version}
-                                </p>
-                            </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <StatusDot
-                                status={getNodeStatusType(node.status)}
-                                label={node.status}
-                            />
-                        </div>
-                    </div>
-                </SheetHeader>
-
-                {/* Tabs */}
-                <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-1 flex-col overflow-hidden">
-                    <TabsList className="px-6">
-                        <TabsTrigger value="overview">Overview</TabsTrigger>
-                        <TabsTrigger value="taints">Taints</TabsTrigger>
-                        <TabsTrigger value="resources">Resources</TabsTrigger>
-                    </TabsList>
-
-                    {/* Overview Tab */}
-                    <TabsContent value="overview" className="overflow-auto p-6">
-                        <div className="space-y-6">
-                            {/* System Info */}
-                            <section>
-                                <h3 className="mb-3 text-sm font-medium text-muted-foreground">
-                                    System Info
-                                </h3>
-                                <div className="space-y-2 text-sm">
-                                    <div className="flex justify-between">
-                                        <span className="text-muted-foreground">OS Image</span>
-                                        <span className="font-mono text-xs truncate max-w-[300px]" title={node.osImage}>
-                                            {node.osImage}
-                                        </span>
-                                    </div>
-                                    <div className="flex justify-between">
-                                        <span className="text-muted-foreground">Kernel</span>
-                                        <span className="font-mono text-xs">{node.kernelVersion}</span>
-                                    </div>
-                                    <div className="flex justify-between">
-                                        <span className="text-muted-foreground">Container Runtime</span>
-                                        <span className="font-mono text-xs truncate max-w-[300px]" title={node.containerRuntime}>
-                                            {node.containerRuntime}
-                                        </span>
-                                    </div>
-                                    <div className="flex justify-between">
-                                        <span className="text-muted-foreground">Architecture</span>
-                                        <span className="font-mono text-xs">{node.architecture}</span>
-                                    </div>
-                                    <div className="flex justify-between">
-                                        <span className="text-muted-foreground">Age</span>
-                                        <span>{node.age}</span>
-                                    </div>
-                                    <div className="flex justify-between">
-                                        <span className="text-muted-foreground">Pod Count</span>
-                                        <span>{node.podCount}</span>
-                                    </div>
-                                </div>
-                            </section>
-
-                            {/* Labels */}
-                            {node.labels && Object.keys(node.labels).length > 0 && (
-                                <section>
-                                    <h3 className="mb-3 flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                                        <Tag className="h-4 w-4" />
-                                        Labels ({Object.keys(node.labels).length})
-                                    </h3>
-                                    <div className="flex flex-wrap gap-1.5">
-                                        {Object.entries(node.labels).map(([key, value]) => (
-                                            <Badge
-                                                key={key}
-                                                variant="secondary"
-                                                className="font-mono text-xs"
-                                            >
-                                                {key}={value}
-                                            </Badge>
-                                        ))}
-                                    </div>
-                                </section>
-                            )}
-
-                            {/* Conditions */}
-                            <section>
-                                <h3 className="mb-3 flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                                    <RefreshCw className="h-4 w-4" />
-                                    Conditions ({node.conditions?.length || 0})
-                                </h3>
-                                {node.conditions && node.conditions.length > 0 ? (
-                                    <div className="rounded-md border">
-                                        <Table>
-                                            <TableHeader>
-                                                <TableRow>
-                                                    <TableHead>Type</TableHead>
-                                                    <TableHead>Status</TableHead>
-                                                    <TableHead>Reason</TableHead>
-                                                </TableRow>
-                                            </TableHeader>
-                                            <TableBody>
-                                                {node.conditions.map((condition) => (
-                                                    <TableRow key={condition.type}>
-                                                        <TableCell className="font-medium">
-                                                            {condition.type}
-                                                        </TableCell>
-                                                        <TableCell>
-                                                            <StatusDot
-                                                                status={getConditionStatusType(condition.status)}
-                                                                label={condition.status}
-                                                            />
-                                                        </TableCell>
-                                                        <TableCell className="text-muted-foreground">
-                                                            {condition.reason || '-'}
-                                                        </TableCell>
-                                                    </TableRow>
-                                                ))}
-                                            </TableBody>
-                                        </Table>
-                                    </div>
-                                ) : (
-                                    <p className="text-sm text-muted-foreground">No conditions</p>
-                                )}
-                            </section>
-                        </div>
-                    </TabsContent>
-
-                    {/* Taints Tab */}
-                    <TabsContent value="taints" className="overflow-auto p-6">
-                        <section>
-                            <h3 className="mb-3 flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                                <Shield className="h-4 w-4" />
-                                Taints ({node.taints?.length || 0})
-                            </h3>
-                            {node.taints && node.taints.length > 0 ? (
-                                <div className="rounded-md border">
-                                    <Table>
-                                        <TableHeader>
-                                            <TableRow>
-                                                <TableHead>Key</TableHead>
-                                                <TableHead>Value</TableHead>
-                                                <TableHead>Effect</TableHead>
-                                            </TableRow>
-                                        </TableHeader>
-                                        <TableBody>
-                                            {node.taints.map((taint, index) => (
-                                                <TableRow key={`${taint.key}-${index}`}>
-                                                    <TableCell className="font-mono text-sm">
-                                                        {taint.key}
-                                                    </TableCell>
-                                                    <TableCell className="font-mono text-sm text-muted-foreground">
-                                                        {taint.value || '-'}
-                                                    </TableCell>
-                                                    <TableCell>
-                                                        <Badge variant="outline">
-                                                            {taint.effect}
-                                                        </Badge>
-                                                    </TableCell>
-                                                </TableRow>
-                                            ))}
-                                        </TableBody>
-                                    </Table>
-                                </div>
-                            ) : (
-                                <div className="rounded-md border border-dashed p-8 text-center">
-                                    <Shield className="mx-auto h-8 w-8 text-muted-foreground/50" />
-                                    <p className="mt-2 text-sm text-muted-foreground">
-                                        No taints configured on this node
-                                    </p>
-                                </div>
-                            )}
-                        </section>
-                    </TabsContent>
-
-                    {/* Resources Tab */}
-                    <TabsContent value="resources" className="overflow-auto p-6">
-                        <div className="space-y-6">
-                            <section>
-                                <h3 className="mb-3 flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                                    <HardDrive className="h-4 w-4" />
-                                    Resource Allocation
-                                </h3>
-                                <div className="space-y-6">
-                                    {/* CPU */}
-                                    <div className="rounded-md border p-4 space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <span className="font-medium">CPU</span>
-                                            <span className="text-sm text-muted-foreground">
-                                                {node.cpuUsagePercent}% used
-                                            </span>
-                                        </div>
-                                        <Progress value={node.cpuUsagePercent} className="h-2" />
-                                        <div className="grid grid-cols-2 gap-4 text-sm">
-                                            <div>
-                                                <span className="text-muted-foreground">Capacity</span>
-                                                <p className="font-mono">{formatCPU(node.cpuCapacity)}</p>
-                                            </div>
-                                            <div>
-                                                <span className="text-muted-foreground">Allocatable</span>
-                                                <p className="font-mono">{formatCPU(node.cpuAllocatable)}</p>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Memory */}
-                                    <div className="rounded-md border p-4 space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <span className="font-medium">Memory</span>
-                                            <span className="text-sm text-muted-foreground">
-                                                {node.memoryUsagePercent}% used
-                                            </span>
-                                        </div>
-                                        <Progress value={node.memoryUsagePercent} className="h-2" />
-                                        <div className="grid grid-cols-2 gap-4 text-sm">
-                                            <div>
-                                                <span className="text-muted-foreground">Capacity</span>
-                                                <p className="font-mono">{formatBytes(node.memoryCapacity)}</p>
-                                            </div>
-                                            <div>
-                                                <span className="text-muted-foreground">Allocatable</span>
-                                                <p className="font-mono">{formatBytes(node.memoryAllocatable)}</p>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Pods */}
-                                    <div className="rounded-md border p-4 space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <span className="font-medium">Pods</span>
-                                            <span className="text-sm text-muted-foreground">
-                                                {node.podCount} running
-                                            </span>
-                                        </div>
-                                        <Progress
-                                            value={node.podsAllocatable > 0 ? (node.podCount / node.podsAllocatable) * 100 : 0}
-                                            className="h-2"
-                                        />
-                                        <div className="grid grid-cols-2 gap-4 text-sm">
-                                            <div>
-                                                <span className="text-muted-foreground">Capacity</span>
-                                                <p className="font-mono">{node.podsCapacity} pods</p>
-                                            </div>
-                                            <div>
-                                                <span className="text-muted-foreground">Allocatable</span>
-                                                <p className="font-mono">{node.podsAllocatable} pods</p>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </section>
-                        </div>
-                    </TabsContent>
-                </Tabs>
-            </SheetContent>
-        </Sheet>
+        <>
+            <DataTable
+                data={pods}
+                query={query}
+                columns={NODE_POD_COLUMNS}
+                keyExtractor={podKey}
+                itemName={POD_NOUN}
+                searchValue={podSearchText}
+                searchPlaceholder="Search pods on this node…"
+                onRowClick={selection.select}
+                selectedKey={selection.selectedKey}
+                rowLabel={podRowLabel}
+                empty={{
+                    icon: Box,
+                    title: 'No pods on this node',
+                    description: 'Nothing is scheduled here right now.',
+                }}
+            />
+            {/* Opens over the node's sheet; closing it leads back to this list. */}
+            <PodDetailSheet
+                pod={selection.item}
+                open={selection.open}
+                onOpenChange={selection.setOpen}
+                isGone={selection.isGone}
+            />
+        </>
     )
 }

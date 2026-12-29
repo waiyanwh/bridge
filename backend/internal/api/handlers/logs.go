@@ -1,109 +1,67 @@
 package handlers
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/waiyan/bridge/internal/api/middleware"
 	"github.com/waiyan/bridge/internal/k8s"
+	"github.com/waiyan/bridge/internal/streams"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 )
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true // Allow all origins for development
-	},
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-}
-
-// resolvePodsForWorkload finds pods for a given workload (Deployment, StatefulSet, DaemonSet)
-// and returns the pod list and pod names. It extracts the label selector from the workload
-// and queries for matching pods.
-// Note: This function creates its own timeout context from context.Background() to avoid
-// issues with request context cancellation during WebSocket upgrades.
-func (h *LogsHandler) resolvePodsForWorkload(namespace, name, workloadType string) ([]corev1.Pod, []string, error) {
-	// Create a stable context with timeout for K8s API calls
-	// We don't use the request context because it may be cancelled during WebSocket upgrade
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	clientset, err := h.k8sService.GetClientset()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var labelSelector string
-
-	switch workloadType {
-	case "deployment":
-		deployment, err := clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return nil, nil, err
-		}
-		selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
-		if err != nil {
-			return nil, nil, err
-		}
-		labelSelector = selector.String()
-
-	case "statefulset":
-		statefulset, err := clientset.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return nil, nil, err
-		}
-		selector, err := metav1.LabelSelectorAsSelector(statefulset.Spec.Selector)
-		if err != nil {
-			return nil, nil, err
-		}
-		labelSelector = selector.String()
-
-	case "daemonset":
-		daemonset, err := clientset.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return nil, nil, err
-		}
-		selector, err := metav1.LabelSelectorAsSelector(daemonset.Spec.Selector)
-		if err != nil {
-			return nil, nil, err
-		}
-		labelSelector = selector.String()
-
-	default:
-		// Fallback: treat as a direct selector string
-		labelSelector = name
-	}
-
-	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labelSelector,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	podNames := make([]string, len(pods.Items))
-	for i, pod := range pods.Items {
-		podNames[i] = pod.Name
-	}
-
-	return pods.Items, podNames, nil
-}
+// podResolveTimeout bounds finding the pods of an aggregated log stream.
+const podResolveTimeout = 10 * time.Second
 
 // LogsHandler handles pod log streaming via WebSocket
 type LogsHandler struct {
 	k8sService *k8s.Service
+	registry   *streams.Registry
+	upgrader   websocket.Upgrader
 }
 
 // NewLogsHandler creates a new LogsHandler
-func NewLogsHandler(k8sService *k8s.Service) *LogsHandler {
+func NewLogsHandler(k8sService *k8s.Service, opts StreamOptions) *LogsHandler {
 	return &LogsHandler{
 		k8sService: k8sService,
+		registry:   opts.registry(),
+		upgrader:   opts.upgrader(),
 	}
+}
+
+// open upgrades the request and returns the stream together with the cluster
+// connection it is pinned to. It returns ok=false when the stream could not
+// be set up; the caller only has to return then. On success the caller must
+// call stream.finish.
+func (h *LogsHandler) open(c *gin.Context) (stream *wsStream, active k8s.ActiveClient, ok bool) {
+	conn, err := h.upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		log.Printf("Failed to upgrade to WebSocket: %v", err)
+		return nil, k8s.ActiveClient{}, false
+	}
+
+	// Registered before the client is looked up: a context switch from here
+	// on cancels the stream, so it can never keep reading the old cluster.
+	stream = newWSStream(c.Request.Context(), conn, h.registry, wsLogReadLimit)
+	go stream.readLoop(nil)
+
+	active, err = stream.activeClient(h.k8sService, c.Query(middleware.ContextQueryParam))
+	if err != nil {
+		if !errors.Is(err, errContextSwitched) {
+			h.sendError(stream, "Client not ready: "+err.Error())
+		}
+		stream.finish()
+		return nil, k8s.ActiveClient{}, false
+	}
+	return stream, active, true
 }
 
 // StreamLogs handles GET /api/v1/pods/:namespace/:name/logs
@@ -113,41 +71,21 @@ func (h *LogsHandler) StreamLogs(c *gin.Context) {
 	podName := c.Param("name")
 	container := c.Query("container") // Optional: specific container
 
-	// Upgrade HTTP connection to WebSocket
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
-		log.Printf("Failed to upgrade to WebSocket: %v", err)
+	stream, active, ok := h.open(c)
+	if !ok {
 		return
 	}
-	defer conn.Close()
-
-	// Create context that cancels when connection closes
-	ctx, cancel := context.WithCancel(c.Request.Context())
-	defer cancel()
-
-	// Handle connection close from client
-	go func() {
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				cancel()
-				return
-			}
-		}
-	}()
+	defer stream.finish()
+	ctx := stream.ctx
 
 	// Get pod to find first container if not specified
 	if container == "" {
-		pod, err := h.k8sService.GetPod(ctx, namespace, podName)
+		name, err := k8s.DefaultContainerName(ctx, active.Clientset, namespace, podName)
 		if err != nil {
-			h.sendError(conn, "Failed to get pod: "+err.Error())
+			h.sendError(stream, "Failed to get pod: "+err.Error())
 			return
 		}
-		if len(pod.Spec.Containers) > 0 {
-			container = pod.Spec.Containers[0].Name
-		} else {
-			h.sendError(conn, "No containers found in pod")
-			return
-		}
+		container = name
 	}
 
 	// Configure log options
@@ -158,36 +96,30 @@ func (h *LogsHandler) StreamLogs(c *gin.Context) {
 	}
 
 	// Get log stream
-	stream, err := h.k8sService.GetPodLogs(ctx, namespace, podName, opts)
+	logs, err := k8s.OpenPodLogs(ctx, active.Clientset, namespace, podName, opts)
 	if err != nil {
-		h.sendError(conn, "Failed to get logs: "+err.Error())
+		h.sendError(stream, "Failed to get logs: "+err.Error())
 		return
 	}
-	defer stream.Close()
+	defer logs.Close()
 
 	// Read and send logs
-	scanner := bufio.NewScanner(stream)
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			line := scanner.Text()
-			if err := conn.WriteMessage(websocket.TextMessage, []byte(line)); err != nil {
-				log.Printf("Failed to write to WebSocket: %v", err)
-				return
-			}
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		log.Printf("Scanner error: %v", err)
+	err = forEachLine(logs, func(line []byte) error {
+		return stream.writeMessage(websocket.TextMessage, textFrame(line))
+	})
+	if err != nil && stream.active() {
+		log.Printf("Log stream for pod %s/%s ended: %v", namespace, podName, err)
 	}
 }
 
-func (h *LogsHandler) sendError(conn *websocket.Conn, msg string) {
-	conn.WriteMessage(websocket.TextMessage, []byte("ERROR: "+msg))
-	time.Sleep(100 * time.Millisecond)
+// sendError reports a failure to the client as one "ERROR: " text frame. A
+// stream that was cancelled (client gone, context switched, shutdown) gets no
+// error frame; its close frame says why it ended.
+func (h *LogsHandler) sendError(stream *wsStream, msg string) {
+	if !stream.active() {
+		return
+	}
+	stream.writeMessage(websocket.TextMessage, textFrame([]byte("ERROR: "+msg)))
 }
 
 func int64Ptr(i int64) *int64 {
@@ -216,82 +148,52 @@ func (h *LogsHandler) StreamAggregatedLogs(c *gin.Context) {
 	workloadName := c.Query("name")
 	selector := c.Query("selector")
 
-	log.Printf("Aggregated logs request: type=%s, name=%s, selector=%s, namespace=%s", workloadType, workloadName, selector, namespace)
-
-	// Validate that we have either workload info or a selector
-	if workloadType == "" && workloadName == "" && selector == "" {
-		log.Printf("Missing parameters, returning 400")
+	// A workload needs both its type and its name. A request with only one
+	// of them and no selector must not fall through to an empty selector,
+	// which matches every pod in the namespace.
+	byWorkload := workloadType != "" && workloadName != ""
+	if !byWorkload && selector == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Either 'type' and 'name' or 'selector' query parameter is required"})
 		return
 	}
 
-	// Upgrade HTTP connection to WebSocket
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
-		log.Printf("Failed to upgrade to WebSocket: %v", err)
+	stream, active, ok := h.open(c)
+	if !ok {
 		return
 	}
-	defer conn.Close()
-
-	log.Printf("WebSocket connection established")
-
-	// Create context that cancels when connection closes
-	ctx, cancel := context.WithCancel(c.Request.Context())
-	defer cancel()
-
-	// Handle connection close from client
-	go func() {
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				cancel()
-				return
-			}
-		}
-	}()
+	defer stream.finish()
+	ctx := stream.ctx
 
 	// Resolve pods based on workload type or selector
+	resolveCtx, cancelResolve := context.WithTimeout(ctx, podResolveTimeout)
 	var pods []corev1.Pod
-	var podNames []string
-
-	if workloadType != "" && workloadName != "" {
-		// Use workload-based resolution (uses its own stable context internally)
-		pods, podNames, err = h.resolvePodsForWorkload(namespace, workloadName, workloadType)
-		if err != nil {
-			log.Printf("Failed to resolve pods for %s/%s: %v", workloadType, workloadName, err)
-			h.sendError(conn, "Failed to resolve pods: "+err.Error())
-			return
-		}
+	var err error
+	if byWorkload {
+		pods, err = k8s.ListWorkloadPods(resolveCtx, active.Clientset, namespace, workloadType, workloadName)
 	} else {
-		// Fallback to selector-based resolution
-		// Create a stable context for the K8s API call to avoid issues with WebSocket upgrade
-		listCtx, listCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer listCancel()
-
-		clientset, err := h.k8sService.GetClientset()
-		if err != nil {
-			h.sendError(conn, "Client not ready: "+err.Error())
-			return
+		pods, err = k8s.ListPodsBySelector(resolveCtx, active.Clientset, namespace, selector)
+	}
+	cancelResolve()
+	if err != nil {
+		if stream.active() {
+			log.Printf("Failed to resolve pods for aggregated logs in namespace %s: %v", namespace, err)
 		}
-		podList, err := clientset.CoreV1().Pods(namespace).List(listCtx, metav1.ListOptions{
-			LabelSelector: selector,
-		})
-		if err != nil {
-			log.Printf("Failed to list pods with selector %s: %v", selector, err)
-			h.sendError(conn, "Failed to list pods: "+err.Error())
-			return
+		if byWorkload {
+			h.sendError(stream, "Failed to resolve pods: "+err.Error())
+		} else {
+			h.sendError(stream, "Failed to list pods: "+err.Error())
 		}
-		pods = podList.Items
-		podNames = make([]string, len(pods))
-		for i, pod := range pods {
-			podNames[i] = pod.Name
-		}
+		return
 	}
 
-	log.Printf("Found %d pods", len(pods))
-
 	if len(pods) == 0 {
-		h.sendError(conn, "No pods found")
+		h.sendError(stream, "No pods found")
 		return
+	}
+
+	podNames := make([]string, len(pods))
+	for i, pod := range pods {
+		podNames[i] = pod.Name
 	}
 
 	// Send initial message about which pods we're tailing
@@ -300,8 +202,7 @@ func (h *LogsHandler) StreamAggregatedLogs(c *gin.Context) {
 		"pods":  podNames,
 		"count": len(podNames),
 	}
-	if err := conn.WriteJSON(initMsg); err != nil {
-		log.Printf("Failed to send init message: %v", err)
+	if err := stream.writeJSON(initMsg); err != nil {
 		return
 	}
 
@@ -325,7 +226,7 @@ func (h *LogsHandler) StreamAggregatedLogs(c *gin.Context) {
 		wg.Add(1)
 		go func(podName, containerName string) {
 			defer wg.Done()
-			h.streamPodLogs(ctx, namespace, podName, containerName, logChan)
+			streamPodLogs(ctx, active.Clientset, namespace, podName, containerName, logChan)
 		}(pod.Name, containerName)
 	}
 
@@ -345,16 +246,17 @@ func (h *LogsHandler) StreamAggregatedLogs(c *gin.Context) {
 				// Channel closed, all streams ended
 				return
 			}
-			if err := conn.WriteJSON(logLine); err != nil {
-				log.Printf("Failed to write to WebSocket: %v", err)
+			if err := stream.writeJSON(logLine); err != nil {
 				return
 			}
 		}
 	}
 }
 
-// streamPodLogs streams logs from a single pod to the aggregated channel
-func (h *LogsHandler) streamPodLogs(ctx context.Context, namespace, podName, containerName string, logChan chan<- LogLine) {
+// streamPodLogs streams logs from a single pod to the aggregated channel. It
+// returns when the pod's log ends or ctx is cancelled; it never blocks on a
+// channel nobody reads any more.
+func streamPodLogs(ctx context.Context, clientset kubernetes.Interface, namespace, podName, containerName string, logChan chan<- LogLine) {
 	opts := &corev1.PodLogOptions{
 		Container:  containerName,
 		Follow:     true,
@@ -362,49 +264,44 @@ func (h *LogsHandler) streamPodLogs(ctx context.Context, namespace, podName, con
 		Timestamps: true,
 	}
 
-	stream, err := h.k8sService.GetPodLogs(ctx, namespace, podName, opts)
+	logs, err := k8s.OpenPodLogs(ctx, clientset, namespace, podName, opts)
 	if err != nil {
-		log.Printf("Failed to get logs for pod %s: %v", podName, err)
+		if ctx.Err() == nil {
+			log.Printf("Failed to get logs for pod %s: %v", podName, err)
+		}
 		return
 	}
-	defer stream.Close()
+	defer logs.Close()
 
-	scanner := bufio.NewScanner(stream)
-	for scanner.Scan() {
+	err = forEachLine(logs, func(line []byte) error {
+		timestamp, message := splitLogTimestamp(string(line))
 		select {
+		case logChan <- LogLine{
+			Pod:       podName,
+			Container: containerName,
+			Message:   message,
+			Timestamp: timestamp,
+		}:
+			return nil
 		case <-ctx.Done():
-			return
-		default:
-			line := scanner.Text()
-
-			// Parse timestamp if present (format: 2006-01-02T15:04:05.999999999Z message)
-			timestamp := ""
-			message := line
-			if len(line) > 30 && line[4] == '-' && line[7] == '-' {
-				// Likely has a timestamp prefix
-				spaceIdx := 30 // Approximate position after timestamp
-				for i := 20; i < len(line) && i < 40; i++ {
-					if line[i] == ' ' {
-						spaceIdx = i
-						break
-					}
-				}
-				timestamp = line[:spaceIdx]
-				if spaceIdx < len(line) {
-					message = line[spaceIdx+1:]
-				}
-			}
-
-			logChan <- LogLine{
-				Pod:       podName,
-				Container: containerName,
-				Message:   message,
-				Timestamp: timestamp,
-			}
+			return ctx.Err()
 		}
+	})
+	if err != nil && ctx.Err() == nil {
+		log.Printf("Log stream for pod %s ended: %v", podName, err)
 	}
+}
 
-	if err := scanner.Err(); err != nil {
-		log.Printf("Scanner error for pod %s: %v", podName, err)
+// splitLogTimestamp separates the RFC 3339 timestamp that the API server puts
+// in front of every line (PodLogOptions.Timestamps) from the message. A line
+// without one, such as a later piece of an over-long line, is returned whole.
+func splitLogTimestamp(line string) (timestamp, message string) {
+	candidate, rest, found := strings.Cut(line, " ")
+	if _, err := time.Parse(time.RFC3339Nano, candidate); err != nil {
+		return "", line
 	}
+	if !found {
+		return candidate, ""
+	}
+	return candidate, rest
 }

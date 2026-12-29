@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -26,13 +25,19 @@ func NewWorkloadActionsHandler(k8sService *k8s.Service) *WorkloadActionsHandler 
 }
 
 // ScaleRequest represents the request body for scaling
+//
+// Replicas is a pointer so that "required" means "present in the body". On a
+// plain int32 it rejects the zero value, which made scaling to 0 impossible.
 type ScaleRequest struct {
-	Replicas int32 `json:"replicas" binding:"required,min=0"`
+	Replicas *int32 `json:"replicas" binding:"required,min=0"`
 }
 
 // SuspendRequest represents the request body for suspend/resume
+//
+// Suspend is a pointer so that a body without the field is rejected instead
+// of being read as "resume".
 type SuspendRequest struct {
-	Suspend bool `json:"suspend"`
+	Suspend *bool `json:"suspend" binding:"required"`
 }
 
 // ActionResponse represents the response for workload actions
@@ -56,13 +61,10 @@ func (h *WorkloadActionsHandler) RestartWorkload(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-	clientset, err := h.k8sService.GetClientset()
+	ctx := c.Request.Context()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
@@ -81,10 +83,7 @@ func (h *WorkloadActionsHandler) RestartWorkload(c *gin.Context) {
 
 	patchData, err := json.Marshal(restartPatch)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "PATCH_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "PATCH_ERROR", err)
 		return
 	}
 
@@ -110,10 +109,7 @@ func (h *WorkloadActionsHandler) RestartWorkload(c *gin.Context) {
 	}
 
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "RESTART_FAILED",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "RESTART_FAILED", err)
 		return
 	}
 
@@ -147,29 +143,23 @@ func (h *WorkloadActionsHandler) ScaleWorkload(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-	clientset, err := h.k8sService.GetClientset()
+	ctx := c.Request.Context()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
 	// Patch data for scaling
 	scalePatch := map[string]interface{}{
 		"spec": map[string]interface{}{
-			"replicas": req.Replicas,
+			"replicas": *req.Replicas,
 		},
 	}
 
 	patchData, err := json.Marshal(scalePatch)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "PATCH_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "PATCH_ERROR", err)
 		return
 	}
 
@@ -191,16 +181,13 @@ func (h *WorkloadActionsHandler) ScaleWorkload(c *gin.Context) {
 	}
 
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "SCALE_FAILED",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "SCALE_FAILED", err)
 		return
 	}
 
 	c.JSON(http.StatusOK, ActionResponse{
 		Success: true,
-		Message: fmt.Sprintf("Scaled %s/%s to %d replicas", kind, name, req.Replicas),
+		Message: fmt.Sprintf("Scaled %s/%s to %d replicas", kind, name, *req.Replicas),
 	})
 }
 
@@ -227,29 +214,23 @@ func (h *WorkloadActionsHandler) SuspendCronJob(c *gin.Context) {
 		return
 	}
 
-	ctx := context.Background()
-	clientset, err := h.k8sService.GetClientset()
+	ctx := c.Request.Context()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
 	// Patch data for suspend
 	suspendPatch := map[string]interface{}{
 		"spec": map[string]interface{}{
-			"suspend": req.Suspend,
+			"suspend": *req.Suspend,
 		},
 	}
 
 	patchData, err := json.Marshal(suspendPatch)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "PATCH_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "PATCH_ERROR", err)
 		return
 	}
 
@@ -258,15 +239,12 @@ func (h *WorkloadActionsHandler) SuspendCronJob(c *gin.Context) {
 	)
 
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "SUSPEND_FAILED",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "SUSPEND_FAILED", err)
 		return
 	}
 
 	action := "resumed"
-	if req.Suspend {
+	if *req.Suspend {
 		action = "suspended"
 	}
 
