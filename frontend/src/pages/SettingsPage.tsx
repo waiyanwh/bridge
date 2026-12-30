@@ -1,22 +1,40 @@
-import {
-    Clock,
-    Eye,
-    EyeOff,
-    LayoutList,
-    Github,
-    Cpu,
-    Palette
-} from 'lucide-react'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Switch } from '@/components/ui/switch'
+import { Monitor, Moon, Sun } from 'lucide-react'
+import { AboutBridge } from '@/components/settings/AboutBridge'
+import { ProtectedContexts } from '@/components/settings/ProtectedContexts'
+import { SegmentedControl, type SegmentedOption } from '@/components/settings/SegmentedControl'
+import { SettingRow, SettingsSection } from '@/components/settings/SettingsSection'
+import { PageHeader } from '@/components/ui/page-header'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Label } from '@/components/ui/label'
-import { Separator } from '@/components/ui/separator'
-import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
+import { Switch } from '@/components/ui/switch'
 import { useSettings } from '@/context/SettingsContext'
 import { useTheme, type Theme } from '@/context/ThemeContext'
-import packageJson from '../../package.json'
+
+const THEMES: ReadonlyArray<SegmentedOption<Theme>> = [
+    { value: 'system', label: 'System', icon: Monitor },
+    { value: 'light', label: 'Light', icon: Sun },
+    { value: 'dark', label: 'Dark', icon: Moon },
+]
+
+type Density = 'normal' | 'compact'
+
+const DENSITIES: ReadonlyArray<SegmentedOption<Density>> = [
+    { value: 'normal', label: 'Normal' },
+    { value: 'compact', label: 'Compact' },
+]
+
+const REFRESH_INTERVALS: ReadonlyArray<{ value: number; label: string }> = [
+    { value: 0, label: 'Off' },
+    { value: 5000, label: 'Every 5 seconds' },
+    { value: 10000, label: 'Every 10 seconds' },
+    { value: 30000, label: 'Every 30 seconds' },
+    { value: 60000, label: 'Every minute' },
+]
+
+/** Label for an interval that was stored by another version of Bridge and is not one of the choices. */
+function customIntervalLabel(milliseconds: number): string {
+    const seconds = Math.round(milliseconds / 100) / 10
+    return `Every ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`
+}
 
 export function SettingsPage() {
     const {
@@ -25,185 +43,68 @@ export function SettingsPage() {
         showSystemNamespaces,
         setShowSystemNamespaces,
         tableDensity,
-        setTableDensity
+        setTableDensity,
     } = useSettings()
-
     const { theme, setTheme } = useTheme()
-
-    const themeOptions: { value: Theme; label: string; icon: string }[] = [
-        { value: 'light', label: 'Light', icon: '☀️' },
-        { value: 'dark', label: 'Dark', icon: '🌙' },
-        { value: 'bridge', label: 'Bridge', icon: '🌉' },
-    ]
+    const intervalIsListed = REFRESH_INTERVALS.some((option) => option.value === refreshInterval)
 
     return (
-        <div className="space-y-6 max-w-4xl mx-auto py-6">
-            <div>
-                <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
-                <p className="text-sm text-muted-foreground">
-                    Manage your preferences and application configuration.
-                </p>
+        <div className="max-w-3xl">
+            <PageHeader title="Settings" description="Saved on this computer. Changes apply immediately." />
+
+            <div className="grid gap-4">
+                <SettingsSection title="Appearance">
+                    <SettingRow group label="Theme" description="System follows the light or dark setting of your operating system.">
+                        {({ labelId, descriptionId }) => (
+                            <SegmentedControl value={theme} onChange={setTheme} options={THEMES} labelledBy={labelId} describedBy={descriptionId} />
+                        )}
+                    </SettingRow>
+                    <SettingRow group label="Table density" description="Compact makes table rows shorter, so more of them fit on the screen.">
+                        {({ labelId, descriptionId }) => (
+                            <SegmentedControl value={tableDensity} onChange={setTableDensity} options={DENSITIES} labelledBy={labelId} describedBy={descriptionId} />
+                        )}
+                    </SettingRow>
+                </SettingsSection>
+
+                <SettingsSection title="Data">
+                    <SettingRow
+                        label="Refresh interval"
+                        description="How often lists and the overview reload on their own while the window is visible. When it is off, they reload when you open a page, come back to the window or press Refresh."
+                    >
+                        {({ controlId, descriptionId }) => (
+                            <Select value={String(refreshInterval)} onValueChange={(value) => setRefreshInterval(Number(value))}>
+                                <SelectTrigger id={controlId} aria-describedby={descriptionId} className="w-full sm:w-48">
+                                    <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    {REFRESH_INTERVALS.map((option) => (
+                                        <SelectItem key={option.value} value={String(option.value)}>{option.label}</SelectItem>
+                                    ))}
+                                    {intervalIsListed ? null : (
+                                        <SelectItem value={String(refreshInterval)}>{customIntervalLabel(refreshInterval)}</SelectItem>
+                                    )}
+                                </SelectContent>
+                            </Select>
+                        )}
+                    </SettingRow>
+                    <SettingRow
+                        label="System namespaces"
+                        description="Lists kube-system, kube-public and kube-node-lease in the namespace picker."
+                    >
+                        {({ controlId, descriptionId }) => (
+                            <Switch id={controlId} aria-describedby={descriptionId} checked={showSystemNamespaces} onCheckedChange={setShowSystemNamespaces} />
+                        )}
+                    </SettingRow>
+                </SettingsSection>
+
+                <SettingsSection title="Protected contexts">
+                    <ProtectedContexts />
+                </SettingsSection>
+
+                <SettingsSection title="About">
+                    <AboutBridge />
+                </SettingsSection>
             </div>
-
-            {/* General Section */}
-            <Card>
-                <CardHeader>
-                    <div className="flex items-center gap-2">
-                        <Clock className="h-5 w-5 text-muted-foreground" />
-                        <CardTitle className="text-lg">General</CardTitle>
-                    </div>
-                </CardHeader>
-                <CardContent className="space-y-6">
-                    <div className="flex items-center justify-between">
-                        <div className="space-y-0.5">
-                            <Label className="text-base">Auto-Refresh Rate</Label>
-                            <p className="text-sm text-muted-foreground">
-                                How often to fetch new data from the cluster.
-                            </p>
-                        </div>
-                        <Select
-                            value={refreshInterval.toString()}
-                            onValueChange={(val) => setRefreshInterval(parseInt(val))}
-                        >
-                            <SelectTrigger className="w-[180px]">
-                                <SelectValue placeholder="Select interval" />
-                            </SelectTrigger>
-                            <SelectContent>
-                                <SelectItem value="0">Off (Manual)</SelectItem>
-                                <SelectItem value="5000">5 seconds</SelectItem>
-                                <SelectItem value="10000">10 seconds</SelectItem>
-                                <SelectItem value="30000">30 seconds</SelectItem>
-                                <SelectItem value="60000">1 minute</SelectItem>
-                            </SelectContent>
-                        </Select>
-                    </div>
-                </CardContent>
-            </Card>
-
-            {/* Theme Section */}
-            <Card>
-                <CardHeader>
-                    <div className="flex items-center gap-2">
-                        <Palette className="h-5 w-5 text-muted-foreground" />
-                        <CardTitle className="text-lg">Theme</CardTitle>
-                    </div>
-                </CardHeader>
-                <CardContent className="space-y-6">
-                    <div className="flex items-center justify-between">
-                        <div className="space-y-0.5">
-                            <Label className="text-base">Color Theme</Label>
-                            <p className="text-sm text-muted-foreground">
-                                Choose your preferred color scheme.
-                            </p>
-                        </div>
-                        <div className="flex items-center gap-1 rounded-lg border p-1 bg-muted/20">
-                            {themeOptions.map((option) => (
-                                <Button
-                                    key={option.value}
-                                    variant={theme === option.value ? 'secondary' : 'ghost'}
-                                    size="sm"
-                                    onClick={() => setTheme(option.value)}
-                                    className="h-8 gap-1.5 text-xs"
-                                >
-                                    <span>{option.icon}</span>
-                                    <span>{option.label}</span>
-                                </Button>
-                            ))}
-                        </div>
-                    </div>
-                </CardContent>
-            </Card>
-
-            <Card>
-                <CardHeader>
-                    <div className="flex items-center gap-2">
-                        <LayoutList className="h-5 w-5 text-muted-foreground" />
-                        <CardTitle className="text-lg">Appearance</CardTitle>
-                    </div>
-                </CardHeader>
-                <CardContent className="space-y-6">
-                    <div className="flex items-center justify-between">
-                        <div className="space-y-0.5">
-                            <Label className="text-base">Show System Namespaces</Label>
-                            <p className="text-sm text-muted-foreground">
-                                Show kube-system and other internal namespaces in dropdowns.
-                            </p>
-                        </div>
-                        <div className="flex items-center gap-2">
-                            {showSystemNamespaces ? (
-                                <Eye className="h-4 w-4 text-muted-foreground" />
-                            ) : (
-                                <EyeOff className="h-4 w-4 text-muted-foreground" />
-                            )}
-                            <Switch
-                                checked={showSystemNamespaces}
-                                onCheckedChange={setShowSystemNamespaces}
-                            />
-                        </div>
-                    </div>
-
-                    <Separator />
-
-                    <div className="flex items-center justify-between">
-                        <div className="space-y-0.5">
-                            <Label className="text-base">Table Density</Label>
-                            <p className="text-sm text-muted-foreground">
-                                Control the spacing in data tables.
-                            </p>
-                        </div>
-                        <div className="flex items-center gap-2 rounded-lg border p-1 bg-muted/20">
-                            <Button
-                                variant={tableDensity === 'normal' ? 'secondary' : 'ghost'}
-                                size="sm"
-                                onClick={() => setTableDensity('normal')}
-                                className="h-7 text-xs"
-                            >
-                                Normal
-                            </Button>
-                            <Button
-                                variant={tableDensity === 'compact' ? 'secondary' : 'ghost'}
-                                size="sm"
-                                onClick={() => setTableDensity('compact')}
-                                className="h-7 text-xs"
-                            >
-                                Compact
-                            </Button>
-                        </div>
-                    </div>
-                </CardContent>
-            </Card>
-
-            {/* About Section */}
-            <Card>
-                <CardHeader>
-                    <div className="flex items-center gap-2">
-                        <Cpu className="h-5 w-5 text-muted-foreground" />
-                        <CardTitle className="text-lg">About</CardTitle>
-                    </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                    <div className="flex items-center justify-between rounded-lg border p-4">
-                        <div className="space-y-1">
-                            <p className="font-medium">Bridge</p>
-                            <p className="text-sm text-muted-foreground">
-                                High-performance Kubernetes dashboard.
-                            </p>
-                        </div>
-                        <Badge variant="secondary" className="font-mono">
-                            v{packageJson.version}
-                        </Badge>
-                    </div>
-
-                    <div className="flex justify-end">
-                        <Button variant="outline" className="gap-2" asChild>
-                            <a href="https://github.com/waiyanwh/bridge" target="_blank" rel="noopener noreferrer">
-                                <Github className="h-4 w-4" />
-                                View on GitHub
-                            </a>
-                        </Button>
-                    </div>
-                </CardContent>
-            </Card>
         </div>
     )
 }

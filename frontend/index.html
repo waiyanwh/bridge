@@ -1,11 +1,35 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 
 <head>
   <meta charset="UTF-8" />
-  <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bridge | Cluster Command</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#0d1017" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>Bridge</title>
+  <style>
+    /* Painted before the stylesheet loads, so the window never flashes the wrong theme. */
+    html { background: #f9fafb; }
+    html.theme-dark { background: #0d1017; }
+  </style>
+  <script>
+    // Resolve the theme before first paint. Keep in sync with src/context/ThemeContext.tsx.
+    (function () {
+      var theme = 'system'
+      try {
+        var saved = localStorage.getItem('bridge_theme')
+        if (saved === 'light' || saved === 'dark') theme = saved
+      } catch (e) { /* storage unavailable: follow the system */ }
+      var dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      var root = document.documentElement
+      root.classList.add(dark ? 'theme-dark' : 'theme-light')
+      if (dark) root.classList.add('dark')
+      root.dataset.resolvedTheme = dark ? 'dark' : 'light'
+      var meta = document.querySelector('meta[name="theme-color"]')
+      if (meta) meta.setAttribute('content', dark ? '#0d1017' : '#f9fafb')
+    })()
+  </script>
 </head>
 
 <body>

@@ -1,6 +1,5 @@
-const API_BASE = '/api/v1'
+import { request, seg } from './client'
 
-// CRD Types
 export interface CRDResource {
     kind: string
     name: string
@@ -28,37 +27,21 @@ export interface CustomResourcesResponse {
     count: number
 }
 
-// Fetch all CRD groups
-export async function fetchCRDGroups(): Promise<CRDGroup[]> {
-    const response = await fetch(`${API_BASE}/crds`)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch CRD groups')
-    }
-
-    return response.json()
+export function fetchCRDGroups(signal?: AbortSignal): Promise<CRDGroup[]> {
+    return request('/crds', { signal, fallback: "Couldn't load custom resource definitions." })
 }
 
-// Fetch custom resources for a specific CRD
-export async function fetchCustomResources(
+/** Omit `namespace` to list across all namespaces (or for cluster-scoped resources). */
+export function fetchCustomResources(
     group: string,
     version: string,
     resource: string,
-    namespace?: string
+    namespace?: string,
+    signal?: AbortSignal,
 ): Promise<CustomResourcesResponse> {
-    let url = `${API_BASE}/custom/${encodeURIComponent(group)}/${encodeURIComponent(version)}/${encodeURIComponent(resource)}`
-
-    if (namespace) {
-        url += `?namespace=${encodeURIComponent(namespace)}`
-    }
-
-    const response = await fetch(url)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch custom resources')
-    }
-
-    return response.json()
+    return request(`/custom/${seg(group)}/${seg(version)}/${seg(resource)}`, {
+        query: { namespace: namespace || undefined },
+        signal,
+        fallback: "Couldn't load custom resources.",
+    })
 }

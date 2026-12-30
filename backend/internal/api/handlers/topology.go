@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
-
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -49,10 +51,16 @@ type TopologyEdge struct {
 	Animated bool   `json:"animated,omitempty"`
 }
 
-// TopologyResponse represents the full topology graph
+// TopologyResponse represents the full topology graph. Nodes and edges are in
+// a fixed order: the same resources always give the same response.
+//
+// A kind named in Unavailable has no nodes because it could not be listed, and
+// what depends on it is unknown: an ingress may route to a service that exists.
 type TopologyResponse struct {
 	Nodes []TopologyNode `json:"nodes"`
 	Edges []TopologyEdge `json:"edges"`
+
+	k8s.Availability
 }
 
 // GetTopology handles GET /api/v1/bridge/topology
@@ -63,185 +71,92 @@ func (h *TopologyHandler) GetTopology(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(ctx)
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
+	resources, err := k8s.ListTopologyResources(ctx, clientset, namespace)
+	if err != nil {
+		respondK8sError(c, "KUBERNETES_ERROR", err)
+		return
+	}
+
+	c.JSON(http.StatusOK, buildTopology(resources))
+}
+
+// buildTopology turns the resources of a namespace into the graph: ingresses,
+// services, deployments and pods, each kind sorted by name, and the edges
+// between them.
+func buildTopology(resources *k8s.TopologyResources) TopologyResponse {
 	nodes := []TopologyNode{}
 	edges := []TopologyEdge{}
 
-	// Maps for building relationships
-	serviceSelectors := make(map[string]map[string]string) // serviceName -> selector
-	podLabels := make(map[string]map[string]string)        // podName -> labels
-	deploymentPods := make(map[string]string)              // podName -> deploymentName (via OwnerRef)
+	for _, ing := range resources.Ingresses {
+		nodeID := fmt.Sprintf("ingress-%s", ing.Name)
+		nodes = append(nodes, TopologyNode{
+			ID:       nodeID,
+			Type:     "ingress",
+			Position: Position{X: 0, Y: 0}, // Layout will be computed on frontend
+			Data: map[string]interface{}{
+				"label":     ing.Name,
+				"name":      ing.Name,
+				"kind":      "Ingress",
+				"namespace": ing.Namespace,
+				"hosts":     getIngressHosts(&ing),
+				"class":     getIngressClass(&ing),
+				"address":   getIngressAddress(&ing),
+				"age":       getAge(ing.CreationTimestamp),
+			},
+		})
 
-	// Fetch Ingresses
-	ingresses, err := clientset.NetworkingV1().Ingresses(namespace).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, ing := range ingresses.Items {
-			nodeID := fmt.Sprintf("ingress-%s", ing.Name)
-			nodes = append(nodes, TopologyNode{
-				ID:       nodeID,
-				Type:     "ingress",
-				Position: Position{X: 0, Y: 0}, // Layout will be computed on frontend
-				Data: map[string]interface{}{
-					"label":     ing.Name,
-					"name":      ing.Name,
-					"kind":      "Ingress",
-					"namespace": ing.Namespace,
-					"hosts":     getIngressHosts(&ing),
-					"class":     getIngressClass(&ing),
-					"address":   getIngressAddress(&ing),
-					"age":       getAge(ing.CreationTimestamp),
-				},
-			})
-
-			// Build edges from Ingress to Services
-			for _, rule := range ing.Spec.Rules {
-				if rule.HTTP != nil {
-					for _, path := range rule.HTTP.Paths {
-						if path.Backend.Service != nil {
-							serviceName := path.Backend.Service.Name
-							edgeID := fmt.Sprintf("%s-to-svc-%s", nodeID, serviceName)
-							edges = append(edges, TopologyEdge{
-								ID:     edgeID,
-								Source: nodeID,
-								Target: fmt.Sprintf("service-%s", serviceName),
-								Type:   "smoothstep",
-							})
-						}
-					}
+		// Build edges from Ingress to Services
+		for _, rule := range ing.Spec.Rules {
+			if rule.HTTP == nil {
+				continue
+			}
+			for _, path := range rule.HTTP.Paths {
+				if path.Backend.Service != nil {
+					serviceName := path.Backend.Service.Name
+					edges = append(edges, TopologyEdge{
+						ID:     fmt.Sprintf("%s-to-svc-%s", nodeID, serviceName),
+						Source: nodeID,
+						Target: fmt.Sprintf("service-%s", serviceName),
+						Type:   "smoothstep",
+					})
 				}
 			}
 		}
 	}
 
-	// Fetch Services
-	services, err := clientset.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, svc := range services.Items {
-			nodeID := fmt.Sprintf("service-%s", svc.Name)
-			nodes = append(nodes, TopologyNode{
-				ID:       nodeID,
-				Type:     "service",
-				Position: Position{X: 0, Y: 0},
-				Data: map[string]interface{}{
-					"label":      svc.Name,
-					"name":       svc.Name,
-					"kind":       "Service",
-					"namespace":  svc.Namespace,
-					"type":       string(svc.Spec.Type),
-					"clusterIP":  svc.Spec.ClusterIP,
-					"ports":      getServicePorts(&svc),
-					"externalIP": getServiceExternalIP(&svc),
-					"selector":   svc.Spec.Selector,
-					"age":        getAge(svc.CreationTimestamp),
-				},
-			})
+	for _, svc := range resources.Services {
+		nodeID := fmt.Sprintf("service-%s", svc.Name)
+		nodes = append(nodes, TopologyNode{
+			ID:       nodeID,
+			Type:     "service",
+			Position: Position{X: 0, Y: 0},
+			Data: map[string]interface{}{
+				"label":      svc.Name,
+				"name":       svc.Name,
+				"kind":       "Service",
+				"namespace":  svc.Namespace,
+				"type":       string(svc.Spec.Type),
+				"clusterIP":  svc.Spec.ClusterIP,
+				"ports":      getServicePorts(&svc),
+				"externalIP": getServiceExternalIP(&svc),
+				"selector":   svc.Spec.Selector,
+				"age":        getAge(svc.CreationTimestamp),
+			},
+		})
 
-			// Store selector for later matching
-			if len(svc.Spec.Selector) > 0 {
-				serviceSelectors[svc.Name] = svc.Spec.Selector
-			}
-		}
-	}
-
-	// Fetch Deployments
-	deployments, err := clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, dep := range deployments.Items {
-			nodeID := fmt.Sprintf("deployment-%s", dep.Name)
-
-			ready := int32(0)
-			if dep.Status.ReadyReplicas > 0 {
-				ready = dep.Status.ReadyReplicas
-			}
-
-			nodes = append(nodes, TopologyNode{
-				ID:       nodeID,
-				Type:     "deployment",
-				Position: Position{X: 0, Y: 0},
-				Data: map[string]interface{}{
-					"label":        dep.Name,
-					"name":         dep.Name,
-					"kind":         "Deployment",
-					"namespace":    dep.Namespace,
-					"replicas":     dep.Status.Replicas,
-					"ready":        ready, // kept for graph compat
-					"readyCount":   ready,
-					"desiredCount": *dep.Spec.Replicas,
-					"images":       getDeploymentImages(&dep),
-					"selector":     dep.Spec.Selector.MatchLabels,
-					"age":          getAge(dep.CreationTimestamp),
-				},
-			})
-		}
-	}
-
-	// Fetch Pods
-	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, pod := range pods.Items {
-			nodeID := fmt.Sprintf("pod-%s", pod.Name)
-
-			status := string(pod.Status.Phase)
-			for _, cs := range pod.Status.ContainerStatuses {
-				if cs.State.Waiting != nil {
-					status = cs.State.Waiting.Reason
-					break
-				}
-			}
-
-			nodes = append(nodes, TopologyNode{
-				ID:       nodeID,
-				Type:     "pod",
-				Position: Position{X: 0, Y: 0},
-				Data: map[string]interface{}{
-					"label":     pod.Name,
-					"name":      pod.Name,
-					"kind":      "Pod",
-					"namespace": pod.Namespace,
-					"status":    status,
-					"ip":        pod.Status.PodIP,
-				},
-			})
-
-			// Store labels for service matching
-			podLabels[pod.Name] = pod.Labels
-
-			// Check OwnerReferences for Deployment relationship
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Kind == "ReplicaSet" {
-					// ReplicaSet name typically includes deployment name
-					rsName := ownerRef.Name
-					// Look up the ReplicaSet to find its owner (Deployment)
-					rs, err := clientset.AppsV1().ReplicaSets(namespace).Get(ctx, rsName, metav1.GetOptions{})
-					if err == nil {
-						for _, rsOwner := range rs.OwnerReferences {
-							if rsOwner.Kind == "Deployment" {
-								deploymentPods[pod.Name] = rsOwner.Name
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Build edges: Service -> Pods (via selector matching)
-	for svcName, selector := range serviceSelectors {
-		for podName, labels := range podLabels {
-			if matchLabels(selector, labels) {
-				edgeID := fmt.Sprintf("svc-%s-to-pod-%s", svcName, podName)
+		// Build edges: Service -> Pods (via selector matching)
+		for _, pod := range resources.Pods {
+			if matchLabels(svc.Spec.Selector, pod.Labels) {
 				edges = append(edges, TopologyEdge{
-					ID:       edgeID,
-					Source:   fmt.Sprintf("service-%s", svcName),
-					Target:   fmt.Sprintf("pod-%s", podName),
+					ID:       fmt.Sprintf("svc-%s-to-pod-%s", svc.Name, pod.Name),
+					Source:   nodeID,
+					Target:   fmt.Sprintf("pod-%s", pod.Name),
 					Type:     "smoothstep",
 					Animated: true,
 				})
@@ -249,21 +164,97 @@ func (h *TopologyHandler) GetTopology(c *gin.Context) {
 		}
 	}
 
-	// Build edges: Deployment -> Pods (via OwnerReference)
-	for podName, depName := range deploymentPods {
-		edgeID := fmt.Sprintf("dep-%s-to-pod-%s", depName, podName)
-		edges = append(edges, TopologyEdge{
-			ID:     edgeID,
-			Source: fmt.Sprintf("deployment-%s", depName),
-			Target: fmt.Sprintf("pod-%s", podName),
-			Type:   "smoothstep",
+	for _, dep := range resources.Deployments {
+		// Both are pointers in the API types; never assume they are set.
+		desired := int32(0)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		var selector map[string]string
+		if dep.Spec.Selector != nil {
+			selector = dep.Spec.Selector.MatchLabels
+		}
+
+		nodes = append(nodes, TopologyNode{
+			ID:       fmt.Sprintf("deployment-%s", dep.Name),
+			Type:     "deployment",
+			Position: Position{X: 0, Y: 0},
+			Data: map[string]interface{}{
+				"label":        dep.Name,
+				"name":         dep.Name,
+				"kind":         "Deployment",
+				"namespace":    dep.Namespace,
+				"replicas":     dep.Status.Replicas,
+				"ready":        dep.Status.ReadyReplicas, // kept for graph compat
+				"readyCount":   dep.Status.ReadyReplicas,
+				"desiredCount": desired,
+				"images":       getDeploymentImages(&dep),
+				"selector":     selector,
+				"age":          getAge(dep.CreationTimestamp),
+			},
 		})
 	}
 
-	c.JSON(http.StatusOK, TopologyResponse{
-		Nodes: nodes,
-		Edges: edges,
+	// A pod is owned by a ReplicaSet, and that by the Deployment.
+	deploymentOf := make(map[string]string, len(resources.ReplicaSets))
+	for _, rs := range resources.ReplicaSets {
+		for _, owner := range rs.OwnerReferences {
+			if owner.Kind == "Deployment" {
+				deploymentOf[rs.Name] = owner.Name
+			}
+		}
+	}
+
+	for _, pod := range resources.Pods {
+		nodeID := fmt.Sprintf("pod-%s", pod.Name)
+
+		status := string(pod.Status.Phase)
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.State.Waiting != nil {
+				status = cs.State.Waiting.Reason
+				break
+			}
+		}
+
+		nodes = append(nodes, TopologyNode{
+			ID:       nodeID,
+			Type:     "pod",
+			Position: Position{X: 0, Y: 0},
+			Data: map[string]interface{}{
+				"label":     pod.Name,
+				"name":      pod.Name,
+				"kind":      "Pod",
+				"namespace": pod.Namespace,
+				"status":    status,
+				"ip":        pod.Status.PodIP,
+			},
+		})
+
+		// Build edges: Deployment -> Pods (via OwnerReference)
+		for _, owner := range pod.OwnerReferences {
+			if owner.Kind != "ReplicaSet" {
+				continue
+			}
+			if deployment, ok := deploymentOf[owner.Name]; ok {
+				edges = append(edges, TopologyEdge{
+					ID:     fmt.Sprintf("dep-%s-to-pod-%s", deployment, pod.Name),
+					Source: fmt.Sprintf("deployment-%s", deployment),
+					Target: nodeID,
+					Type:   "smoothstep",
+				})
+			}
+		}
+	}
+
+	kindOrder := map[string]int{"ingress": 0, "service": 1, "deployment": 2, "pod": 3}
+	slices.SortStableFunc(nodes, func(a, b TopologyNode) int {
+		return cmp.Or(cmp.Compare(kindOrder[a.Type], kindOrder[b.Type]), strings.Compare(a.ID, b.ID))
 	})
+	slices.SortStableFunc(edges, func(a, b TopologyEdge) int {
+		return cmp.Or(strings.Compare(a.Source, b.Source), strings.Compare(a.Target, b.Target))
+	})
+
+	return TopologyResponse{Nodes: nodes, Edges: edges, Availability: resources.Availability}
 }
 
 // matchLabels checks if all selector labels match pod labels

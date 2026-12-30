@@ -1,40 +1,43 @@
 package handlers
 
 import (
-	"context"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/waiyan/bridge/internal/k8s"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
-	"sigs.k8s.io/yaml"
 )
+
+// MaxYAMLBodyBytes is the largest request body ApplyYAML accepts. A single
+// Kubernetes object cannot be larger than about 1.5 MiB in etcd; the rest is
+// room for JSON string escaping.
+const MaxYAMLBodyBytes = 4 << 20
+
+// CodeSecretsNotEditable is returned for Secrets requested through the generic
+// resource endpoints. Their values are only available through the reveal
+// endpoint, which the user has to ask for explicitly.
+const CodeSecretsNotEditable = "SECRETS_NOT_EDITABLE"
+
+// CodeResourceVersionRequired is returned for a YAML document without the
+// metadata.resourceVersion it was opened with.
+const CodeResourceVersionRequired = "RESOURCE_VERSION_REQUIRED"
 
 // YAMLHandler handles YAML view/edit requests
 type YAMLHandler struct {
-	k8sService    *k8s.Service
-	dynamicClient dynamic.Interface
+	k8sService *k8s.Service
 }
 
-// NewYAMLHandler creates a new YAMLHandler
-func NewYAMLHandler(k8sService *k8s.Service) (*YAMLHandler, error) {
-	config, err := k8sService.GetConfig()
-	if err != nil {
-		return nil, err
-	}
-
-	dynamicClient, err := dynamic.NewForConfig(config)
-	if err != nil {
-		return nil, err
-	}
+// NewYAMLHandler creates a new YAMLHandler. The cluster client is looked up on
+// every request, so the handler always works on the active context.
+func NewYAMLHandler(k8sService *k8s.Service) *YAMLHandler {
 	return &YAMLHandler{
-		k8sService:    k8sService,
-		dynamicClient: dynamicClient,
-	}, nil
+		k8sService: k8sService,
+	}
 }
 
 // GetYAMLResponse represents the YAML response
@@ -68,6 +71,11 @@ func getGVR(resourceType string) (schema.GroupVersionResource, bool) {
 		"cronjob":      {Group: "batch", Version: "v1", Resource: "cronjobs"},
 		"jobs":         {Group: "batch", Version: "v1", Resource: "jobs"},
 		"job":          {Group: "batch", Version: "v1", Resource: "jobs"},
+
+		// Autoscaling
+		"horizontalpodautoscalers": {Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"},
+		"horizontalpodautoscaler":  {Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"},
+		"hpa":                      {Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"},
 
 		// Network
 		"services":        {Group: "", Version: "v1", Resource: "services"},
@@ -136,18 +144,44 @@ func isNamespaced(resourceType string) bool {
 	return !clusterScoped[strings.ToLower(resourceType)]
 }
 
-// GetYAML handles GET /api/v1/yaml/:resourceType/:namespace/:name
-func (h *YAMLHandler) GetYAML(c *gin.Context) {
+// checkGenericResource decides whether a resource may be read or written
+// through the generic endpoints (YAML and custom resources). It writes the
+// error response and returns false for Secrets, and for names that are not
+// valid in an API path: something like ".." as the group would address another
+// API than the one it is checked as.
+func checkGenericResource(c *gin.Context, gvr schema.GroupVersionResource) bool {
+	if (gvr.Group != "" && len(validation.IsDNS1123Subdomain(gvr.Group)) > 0) ||
+		len(validation.IsDNS1123Label(gvr.Version)) > 0 ||
+		len(validation.IsDNS1123Label(gvr.Resource)) > 0 {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "INVALID_RESOURCE_TYPE",
+			Message: "Invalid API group, version or resource name.",
+		})
+		return false
+	}
+	if gvr.Group == "" && gvr.Resource == "secrets" {
+		c.JSON(http.StatusForbidden, ErrorResponse{
+			Error:   CodeSecretsNotEditable,
+			Message: "Secrets cannot be viewed or edited as YAML, because that would show every value. Open the secret and use Reveal to see its values.",
+		})
+		return false
+	}
+	return true
+}
+
+// resourceRef maps the route and query parameters of a YAML request to the
+// object they name. It writes the error response and returns false when the
+// resource type is not supported or may not be used here.
+func (h *YAMLHandler) resourceRef(c *gin.Context) (k8s.ResourceRef, bool) {
 	resourceType := c.Param("resourceType")
 	namespace := c.Param("namespace")
-	name := c.Param("name")
 
 	// Check for CRD group/version query params
 	group := c.Query("group")
 	version := c.Query("version")
 
 	var gvr schema.GroupVersionResource
-	var namespaced bool
+	namespaced := true
 
 	if group != "" && version != "" {
 		// CRD resource - use dynamic GVR from query params
@@ -156,8 +190,7 @@ func (h *YAMLHandler) GetYAML(c *gin.Context) {
 			Version:  version,
 			Resource: resourceType,
 		}
-		// For CRDs, we need to determine if namespaced - assume namespaced if namespace provided
-		namespaced = namespace != "" && namespace != "_"
+		// For CRDs the scope is not known here: namespaced when a namespace is given.
 	} else {
 		// Standard resource - use static mapping
 		var ok bool
@@ -167,65 +200,64 @@ func (h *YAMLHandler) GetYAML(c *gin.Context) {
 				Error:   "INVALID_RESOURCE_TYPE",
 				Message: "Unsupported resource type: " + resourceType,
 			})
-			return
+			return k8s.ResourceRef{}, false
 		}
 		namespaced = isNamespaced(resourceType)
 	}
 
-	var resource *unstructured.Unstructured
-	var err error
-
-	if namespaced && namespace != "" && namespace != "_" {
-		resource, err = h.dynamicClient.Resource(gvr).Namespace(namespace).Get(context.Background(), name, metav1.GetOptions{})
-	} else {
-		resource, err = h.dynamicClient.Resource(gvr).Get(context.Background(), name, metav1.GetOptions{})
+	if !checkGenericResource(c, gvr) {
+		return k8s.ResourceRef{}, false
 	}
 
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+	// The route always has a namespace segment; "_" stands for "none".
+	if !namespaced || namespace == "_" {
+		namespace = ""
+	}
+
+	return k8s.ResourceRef{GVR: gvr, Namespace: namespace, Name: c.Param("name")}, true
+}
+
+// GetYAML handles GET /api/v1/yaml/:resourceType/:namespace/:name
+func (h *YAMLHandler) GetYAML(c *gin.Context) {
+	ref, ok := h.resourceRef(c)
+	if !ok {
 		return
 	}
 
-	// Remove managedFields and other noisy metadata
-	unstructured.RemoveNestedField(resource.Object, "metadata", "managedFields")
-	unstructured.RemoveNestedField(resource.Object, "metadata", "resourceVersion")
-	unstructured.RemoveNestedField(resource.Object, "metadata", "uid")
-	unstructured.RemoveNestedField(resource.Object, "metadata", "creationTimestamp")
-	unstructured.RemoveNestedField(resource.Object, "metadata", "generation")
-
-	// Convert to YAML
-	yamlBytes, err := yaml.Marshal(resource.Object)
+	client, err := h.k8sService.DynamicClient(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "YAML_ERROR",
-			Message: "Failed to convert resource to YAML: " + err.Error(),
-		})
+		respondK8sError(c, "CLIENT_ERROR", err)
+		return
+	}
+
+	manifest, err := k8s.GetResourceYAML(c.Request.Context(), client, ref)
+	if err != nil {
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
 	c.JSON(http.StatusOK, GetYAMLResponse{
-		YAML:         string(yamlBytes),
-		ResourceType: resourceType,
-		Name:         name,
-		Namespace:    namespace,
+		YAML:         manifest,
+		ResourceType: c.Param("resourceType"),
+		Name:         ref.Name,
+		Namespace:    c.Param("namespace"),
 	})
 }
 
 // ApplyYAML handles PUT /api/v1/yaml/:resourceType/:namespace/:name
 func (h *YAMLHandler) ApplyYAML(c *gin.Context) {
-	resourceType := c.Param("resourceType")
-	namespace := c.Param("namespace")
-	name := c.Param("name")
+	ref, ok := h.resourceRef(c)
+	if !ok {
+		return
+	}
 
-	// Check for CRD group/version query params
-	group := c.Query("group")
-	version := c.Query("version")
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxYAMLBodyBytes)
 
 	var req ApplyYAMLRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if respondBodyTooLarge(c, err) {
+			return
+		}
 		c.JSON(http.StatusBadRequest, ErrorResponse{
 			Error:   "INVALID_REQUEST",
 			Message: "Invalid request body: " + err.Error(),
@@ -233,86 +265,41 @@ func (h *YAMLHandler) ApplyYAML(c *gin.Context) {
 		return
 	}
 
-	var gvr schema.GroupVersionResource
-	var namespaced bool
+	// Looked up now, not when the handler was created: the edit must go to
+	// the cluster that is active for this request.
+	client, err := h.k8sService.DynamicClient(c.Request.Context())
+	if err != nil {
+		respondK8sError(c, "CLIENT_ERROR", err)
+		return
+	}
 
-	if group != "" && version != "" {
-		// CRD resource - use dynamic GVR from query params
-		gvr = schema.GroupVersionResource{
-			Group:    group,
-			Version:  version,
-			Resource: resourceType,
-		}
-		namespaced = namespace != "" && namespace != "_"
-	} else {
-		// Standard resource - use static mapping
-		var ok bool
-		gvr, ok = getGVR(resourceType)
-		if !ok {
+	applyYAML(c, client, ref, req.YAML)
+}
+
+// applyYAML updates the object in the cluster behind client and answers.
+func applyYAML(c *gin.Context, client dynamic.Interface, ref k8s.ResourceRef, manifest string) {
+	updatedResource, err := k8s.ApplyResourceYAML(c.Request.Context(), client, ref, manifest)
+	if err != nil {
+		if errors.Is(err, k8s.ErrMissingResourceVersion) {
 			c.JSON(http.StatusBadRequest, ErrorResponse{
-				Error:   "INVALID_RESOURCE_TYPE",
-				Message: "Unsupported resource type: " + resourceType,
+				Error:   CodeResourceVersionRequired,
+				Message: "The metadata.resourceVersion line is missing. Put it back, or reload the YAML: Bridge needs it to make sure nobody else changed the object since you opened it.",
 			})
 			return
 		}
-		namespaced = isNamespaced(resourceType)
-	}
-
-	// Parse YAML to unstructured
-	var obj map[string]interface{}
-	if err := yaml.Unmarshal([]byte(req.YAML), &obj); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{
-			Error:   "YAML_ERROR",
-			Message: "Invalid YAML: " + err.Error(),
-		})
-		return
-	}
-
-	// Get current resource to get resourceVersion
-	var currentResource *unstructured.Unstructured
-	var err error
-
-	if namespaced && namespace != "" && namespace != "_" {
-		currentResource, err = h.dynamicClient.Resource(gvr).Namespace(namespace).Get(context.Background(), name, metav1.GetOptions{})
-	} else {
-		currentResource, err = h.dynamicClient.Resource(gvr).Get(context.Background(), name, metav1.GetOptions{})
-	}
-
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: "Failed to get current resource: " + err.Error(),
-		})
-		return
-	}
-
-	// Set resourceVersion for update
-	metadata, ok := obj["metadata"].(map[string]interface{})
-	if !ok {
-		metadata = make(map[string]interface{})
-		obj["metadata"] = metadata
-	}
-	metadata["resourceVersion"] = currentResource.GetResourceVersion()
-	metadata["name"] = name
-	if namespaced {
-		metadata["namespace"] = namespace
-	}
-
-	resource := &unstructured.Unstructured{Object: obj}
-
-	// Update the resource
-	var updatedResource *unstructured.Unstructured
-	if namespaced && namespace != "" && namespace != "_" {
-		updatedResource, err = h.dynamicClient.Resource(gvr).Namespace(namespace).Update(context.Background(), resource, metav1.UpdateOptions{})
-	} else {
-		updatedResource, err = h.dynamicClient.Resource(gvr).Update(context.Background(), resource, metav1.UpdateOptions{})
-	}
-
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: "Failed to update resource: " + err.Error(),
-		})
+		if apierrors.IsConflict(err) {
+			respondK8sErrorWithMessage(c, CodeConflict,
+				ref.Name+" was changed by someone or something else since you opened it. Nothing was applied. Reload the latest version and make your changes again.", err)
+			return
+		}
+		if errors.Is(err, k8s.ErrInvalidManifest) {
+			c.JSON(http.StatusBadRequest, ErrorResponse{
+				Error:   "YAML_ERROR",
+				Message: "Invalid YAML: " + strings.TrimPrefix(err.Error(), k8s.ErrInvalidManifest.Error()+": "),
+			})
+			return
+		}
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 

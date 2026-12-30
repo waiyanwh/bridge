@@ -3,7 +3,9 @@ package handlers
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -11,21 +13,25 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/waiyan/bridge/internal/k8s"
-	authv1 "k8s.io/api/authentication/v1"
-	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 )
 
-// Bridge label constants
+// Bridge label constants. They are defined once, in the k8s package, because
+// the grant lifecycle there and the janitor must agree on them.
 const (
-	LabelManagedBy      = "app.kubernetes.io/managed-by"
-	LabelAccessUser     = "bridge.io/access-user"
-	LabelCreatedAt      = "bridge.io/created-at"
-	AnnotationExpiresAt = "bridge.io/expires-at"
-	ManagedByBridge     = "bridge"
+	LabelManagedBy      = k8s.LabelManagedBy
+	LabelAccessUser     = k8s.LabelAccessUser
+	LabelCreatedAt      = k8s.LabelCreatedAt
+	AnnotationExpiresAt = k8s.AnnotationExpiresAt
+	ManagedByBridge     = k8s.ManagedByBridge
 )
+
+// accessRevokeTimeout bounds a revocation, which is not tied to the request.
+const accessRevokeTimeout = 30 * time.Second
 
 // AccessHandler handles RBAC and access-related HTTP requests
 type AccessHandler struct {
@@ -81,7 +87,10 @@ type ListBridgeAccessResponse struct {
 	Count int                `json:"count"`
 }
 
-// sanitizeName converts a string to a valid Kubernetes resource name
+var invalidNameChars = regexp.MustCompile("[^a-z0-9-]")
+
+// sanitizeName converts a string to a valid Kubernetes resource name. The
+// result is empty when the input has no letter or digit.
 func sanitizeName(name string) string {
 	// Convert to lowercase
 	name = strings.ToLower(name)
@@ -89,13 +98,13 @@ func sanitizeName(name string) string {
 	name = strings.ReplaceAll(name, " ", "-")
 	name = strings.ReplaceAll(name, "_", "-")
 	// Remove any characters that aren't alphanumeric or hyphens
-	reg := regexp.MustCompile("[^a-z0-9-]")
-	name = reg.ReplaceAllString(name, "")
+	name = invalidNameChars.ReplaceAllString(name, "")
 	// Remove leading/trailing hyphens
 	name = strings.Trim(name, "-")
-	// Limit length to 63 characters (K8s limit)
+	// Limit length to 63 characters (K8s limit). Cutting can leave a hyphen
+	// at the end, which neither a name nor a label value may end with.
 	if len(name) > 63 {
-		name = name[:63]
+		name = strings.TrimRight(name[:63], "-")
 	}
 	return name
 }
@@ -119,24 +128,38 @@ func parseDuration(durationStr string) (time.Duration, error) {
 		return 0, nil // Permanent access
 	}
 
+	var duration time.Duration
 	// Handle days (not natively supported by time.ParseDuration)
 	if strings.HasSuffix(durationStr, "d") {
 		daysStr := strings.TrimSuffix(durationStr, "d")
 		days, err := time.ParseDuration(daysStr + "h")
-		if err != nil {
+		if err != nil || days > math.MaxInt64/24 || days < math.MinInt64/24 {
 			return 0, fmt.Errorf("invalid duration: %s", durationStr)
 		}
 		// Convert hours to days (multiply by 24 since we parsed as hours)
-		return days * 24, nil
+		duration = days * 24
+	} else {
+		parsed, err := time.ParseDuration(durationStr)
+		if err != nil {
+			return 0, err
+		}
+		duration = parsed
 	}
 
-	return time.ParseDuration(durationStr)
+	// A negative duration would create access that has already expired.
+	if duration < 0 {
+		return 0, fmt.Errorf("duration must not be negative: %s", durationStr)
+	}
+	return duration, nil
 }
 
 // CreateAccess handles POST /api/v1/bridge/access
 func (h *AccessHandler) CreateAccess(c *gin.Context) {
 	var req CreateBridgeAccessRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if respondBodyTooLarge(c, err) {
+			return
+		}
 		c.JSON(http.StatusBadRequest, ErrorResponse{
 			Error:   "INVALID_REQUEST",
 			Message: err.Error(),
@@ -149,6 +172,13 @@ func (h *AccessHandler) CreateAccess(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, ErrorResponse{
 			Error:   "INVALID_REQUEST",
 			Message: "userLabel is required",
+		})
+		return
+	}
+	if sanitizeName(req.UserLabel) == "" {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "INVALID_REQUEST",
+			Message: "userLabel must contain at least one letter or digit",
 		})
 		return
 	}
@@ -183,215 +213,113 @@ func (h *AccessHandler) CreateAccess(c *gin.Context) {
 		})
 		return
 	}
-	isPermanent := duration == 0
-
-	ctx := c.Request.Context()
-	clientset, err := h.k8sService.GetClientset()
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
+	if duration > 0 && duration < k8s.MinAccessTokenLifetime {
+		// Refuse before anything is created: the cluster would reject the
+		// token request after the ServiceAccount and Role already exist.
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "INVALID_DURATION",
+			Message: fmt.Sprintf("Invalid duration: Kubernetes does not issue tokens for less than %s", formatMinutes(k8s.MinAccessTokenLifetime)),
 		})
 		return
 	}
 
+	// One snapshot for the whole request: the objects, the token and the
+	// server address in the kubeconfig must all belong to the same cluster,
+	// also when the active context is switched while this runs.
+	active, err := h.k8sService.ActiveClient(c.Request.Context())
+	if err != nil {
+		respondK8sError(c, CodeClientNotReady, err)
+		return
+	}
+
+	issueAccess(c, active.Clientset, active.Config, req, duration)
+}
+
+// formatMinutes renders a whole number of minutes, e.g. "10 minutes".
+func formatMinutes(d time.Duration) string {
+	return fmt.Sprintf("%d minutes", int(d/time.Minute))
+}
+
+// issueAccess creates the grant described by an already validated request in
+// the cluster behind clientset and answers with its kubeconfig. When any step
+// fails, everything this request created is removed again.
+func issueAccess(c *gin.Context, clientset kubernetes.Interface, config *rest.Config, req CreateBridgeAccessRequest, duration time.Duration) {
+	ctx := c.Request.Context()
+	isPermanent := duration == 0
+
+	// The answer contains a kubeconfig with a working token.
+	c.Header("Cache-Control", "no-store")
+
 	// Sanitize the user label for use in resource names
 	baseName := sanitizeName(req.UserLabel)
-	saName := baseName + "-sa"
-	roleName := baseName + "-role"
-	bindingName := baseName + "-binding"
-	secretName := baseName + "-token"
+	names := k8s.AccessNamesFor(baseName)
 
-	// Get Bridge labels
-	labels := getBridgeLabels(req.UserLabel)
-
-	// Calculate expiration time (for annotations)
-	var expiresAtStr string
+	// Calculate expiration time (for annotations). The cluster has the last
+	// word on it when it issues the token in step D.
+	var expiresAt time.Time
 	var annotations map[string]string
 	if !isPermanent {
-		expiresAt := time.Now().Add(duration)
-		expiresAtStr = expiresAt.Format(time.RFC3339)
+		expiresAt = time.Now().Add(duration)
 		annotations = map[string]string{
-			AnnotationExpiresAt: expiresAtStr,
+			AnnotationExpiresAt: expiresAt.Format(time.RFC3339),
 		}
 	}
 
-	// Step A: Create ServiceAccount
-	sa := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        saName,
-			Namespace:   req.Namespace,
-			Labels:      labels,
-			Annotations: annotations,
-		},
-	}
-
-	_, err = clientset.CoreV1().ServiceAccounts(req.Namespace).Create(ctx, sa, metav1.CreateOptions{})
+	// Steps A-C (and the token Secret of a permanent grant)
+	rollback, err := k8s.CreateAccessGrant(ctx, clientset, k8s.AccessGrant{
+		BaseName:    baseName,
+		Namespace:   req.Namespace,
+		Labels:      getBridgeLabels(req.UserLabel),
+		Annotations: annotations,
+		Resources:   req.Permissions.Resources,
+		Verbs:       req.Permissions.Verbs,
+		Permanent:   isPermanent,
+	})
 	if err != nil {
-		// Check if already exists
-		if !strings.Contains(err.Error(), "already exists") {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error:   "CREATE_SA_FAILED",
-				Message: fmt.Sprintf("Failed to create ServiceAccount: %v", err),
-			})
-			return
-		}
+		respondAccessCreateError(c, req, err)
+		return
 	}
 
-	// Step B: Create Role
-	role := &rbacv1.Role{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        roleName,
-			Namespace:   req.Namespace,
-			Labels:      labels,
-			Annotations: annotations,
-		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{"", "apps", "batch", "extensions"},
-				Resources: req.Permissions.Resources,
-				Verbs:     req.Permissions.Verbs,
-			},
-		},
-	}
-
-	_, err = clientset.RbacV1().Roles(req.Namespace).Create(ctx, role, metav1.CreateOptions{})
-	if err != nil {
-		if !strings.Contains(err.Error(), "already exists") {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error:   "CREATE_ROLE_FAILED",
-				Message: fmt.Sprintf("Failed to create Role: %v", err),
-			})
-			return
-		}
-	}
-
-	// Step C: Create RoleBinding
-	roleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        bindingName,
-			Namespace:   req.Namespace,
-			Labels:      labels,
-			Annotations: annotations,
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      saName,
-				Namespace: req.Namespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "Role",
-			Name:     roleName,
-		},
-	}
-
-	_, err = clientset.RbacV1().RoleBindings(req.Namespace).Create(ctx, roleBinding, metav1.CreateOptions{})
-	if err != nil {
-		if !strings.Contains(err.Error(), "already exists") {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error:   "CREATE_ROLEBINDING_FAILED",
-				Message: fmt.Sprintf("Failed to create RoleBinding: %v", err),
-			})
-			return
-		}
-	}
-
-	var token, caCert string
+	var token string
+	var caData []byte
 
 	if isPermanent {
-		// Step D (Permanent): Create token Secret for the ServiceAccount
-		tokenSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      secretName,
-				Namespace: req.Namespace,
-				Annotations: map[string]string{
-					"kubernetes.io/service-account.name": saName,
-				},
-				Labels: labels,
-			},
-			Type: corev1.SecretTypeServiceAccountToken,
-		}
-
-		_, err = clientset.CoreV1().Secrets(req.Namespace).Create(ctx, tokenSecret, metav1.CreateOptions{})
-		if err != nil {
-			if !strings.Contains(err.Error(), "already exists") {
-				c.JSON(http.StatusInternalServerError, ErrorResponse{
-					Error:   "CREATE_SECRET_FAILED",
-					Message: fmt.Sprintf("Failed to create token Secret: %v", err),
-				})
-				return
-			}
-		}
-
-		// Wait for the token to be populated
-		for i := 0; i < 10; i++ {
-			time.Sleep(500 * time.Millisecond)
-			secret, err := clientset.CoreV1().Secrets(req.Namespace).Get(ctx, secretName, metav1.GetOptions{})
-			if err != nil {
-				continue
-			}
-			if t, ok := secret.Data["token"]; ok && len(t) > 0 {
-				token = string(t)
-			}
-			if ca, ok := secret.Data["ca.crt"]; ok && len(ca) > 0 {
-				caCert = string(ca)
-			}
-			if token != "" && caCert != "" {
-				break
-			}
-		}
-
-		if token == "" {
+		// Step D (Permanent): wait for the cluster to populate the token Secret
+		token, caData, err = k8s.WaitForStoredAccessToken(ctx, clientset, req.Namespace, baseName)
+		if errors.Is(err, k8s.ErrAccessTokenNotReady) {
+			rollback()
 			c.JSON(http.StatusInternalServerError, ErrorResponse{
 				Error:   "TOKEN_NOT_READY",
 				Message: "Token was not generated in time. The ServiceAccount may not be configured correctly.",
 			})
 			return
 		}
-	} else {
-		// Step D (Temporary): Use TokenRequest API for ephemeral token
-		expirationSeconds := int64(duration.Seconds())
-
-		tokenRequest := &authv1.TokenRequest{
-			Spec: authv1.TokenRequestSpec{
-				ExpirationSeconds: &expirationSeconds,
-			},
-		}
-
-		tokenResponse, err := clientset.CoreV1().ServiceAccounts(req.Namespace).CreateToken(
-			ctx, saName, tokenRequest, metav1.CreateOptions{},
-		)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error:   "TOKEN_REQUEST_FAILED",
-				Message: fmt.Sprintf("Failed to create ephemeral token: %v", err),
-			})
+			rollback()
+			respondK8sErrorWithMessage(c, "TOKEN_NOT_READY", fmt.Sprintf("Failed to read the generated token: %v", err), err)
 			return
 		}
-		token = tokenResponse.Status.Token
-
-		// Get CA cert from cluster config
-		config, getConfigErr := h.k8sService.GetConfig()
-		if getConfigErr == nil {
-			caCert = string(config.CAData)
+	} else {
+		// Step D (Temporary): Use TokenRequest API for ephemeral token
+		var tokenExpiry time.Time
+		token, tokenExpiry, err = k8s.RequestAccessToken(ctx, clientset, req.Namespace, baseName, duration)
+		if err != nil {
+			rollback()
+			respondK8sErrorWithMessage(c, "TOKEN_REQUEST_FAILED", fmt.Sprintf("Failed to create ephemeral token: %v", err), err)
+			return
 		}
-		if caCert == "" {
-			// Try to read from a secret in kube-system
-			secret, err := clientset.CoreV1().Secrets("kube-system").Get(ctx, "default-token", metav1.GetOptions{})
-			if err == nil {
-				if ca, ok := secret.Data["ca.crt"]; ok {
-					caCert = string(ca)
-				}
-			}
+		if err := k8s.AlignAccessExpiry(ctx, clientset, req.Namespace, baseName, expiresAt, tokenExpiry); err != nil {
+			rollback()
+			respondK8sErrorWithMessage(c, "EXPIRY_UPDATE_FAILED", fmt.Sprintf("The cluster issued a token with a different lifetime than requested, and the new expiry could not be recorded: %v", err), err)
+			return
 		}
+		expiresAt = tokenExpiry
 	}
 
 	// Step E: Construct Kubeconfig
-	kubeconfig, err := h.constructKubeconfig(ctx, req.UserLabel, req.Namespace, token, caCert)
+	kubeconfig, err := accessKubeconfig(config, req.UserLabel, req.Namespace, token, caData)
 	if err != nil {
+		rollback()
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "KUBECONFIG_FAILED",
 			Message: fmt.Sprintf("Failed to construct kubeconfig: %v", err),
@@ -400,29 +328,75 @@ func (h *AccessHandler) CreateAccess(c *gin.Context) {
 	}
 
 	message := fmt.Sprintf("Successfully created Bridge access for '%s' in namespace '%s'", req.UserLabel, req.Namespace)
+	expiresAtStr := ""
 	if !isPermanent {
-		message += fmt.Sprintf(" (expires in %s)", req.Duration)
+		expiresAtStr = expiresAt.Format(time.RFC3339)
+		message += fmt.Sprintf(" (expires at %s)", expiresAtStr)
 	}
 
 	c.JSON(http.StatusOK, CreateBridgeAccessResponse{
 		Kubeconfig:     kubeconfig,
-		ServiceAccount: saName,
-		Role:           roleName,
-		RoleBinding:    bindingName,
+		ServiceAccount: names.ServiceAccount,
+		Role:           names.Role,
+		RoleBinding:    names.RoleBinding,
 		ExpiresAt:      expiresAtStr,
 		Message:        message,
 	})
 }
 
+// respondAccessCreateError answers for a grant whose objects could not be
+// created. Nothing of the grant is left in the cluster at this point.
+func respondAccessCreateError(c *gin.Context, req CreateBridgeAccessRequest, err error) {
+	code := "CREATE_FAILED"
+	message := err.Error()
+
+	var createErr *k8s.AccessCreateError
+	if errors.As(err, &createErr) {
+		switch createErr.Kind {
+		case "ServiceAccount":
+			code = "CREATE_SA_FAILED"
+		case "Role":
+			code = "CREATE_ROLE_FAILED"
+		case "RoleBinding":
+			code = "CREATE_ROLEBINDING_FAILED"
+		case "Secret":
+			code = "CREATE_SECRET_FAILED"
+		}
+		if apierrors.IsAlreadyExists(err) {
+			// Never reuse it: an existing Role keeps its old rules and an
+			// existing ServiceAccount its old expiry, whatever was asked for now.
+			message = fmt.Sprintf(
+				"Access for '%s' cannot be created in namespace '%s': the %s '%s' already exists. Revoke the existing access first or use a different name.",
+				req.UserLabel, req.Namespace, createErr.Kind, createErr.Name,
+			)
+		}
+	}
+	respondK8sErrorWithMessage(c, code, message, err)
+}
+
+// accessKubeconfig renders the kubeconfig for a grant in the cluster that
+// config connects to. caData is the CA stored with a permanent token; without
+// it the CA of the connection itself is embedded.
+func accessKubeconfig(config *rest.Config, userLabel, namespace, token string, caData []byte) (string, error) {
+	if config == nil {
+		return "", errors.New("config not ready")
+	}
+	if len(caData) == 0 {
+		clusterCA, err := k8s.ClusterCAData(config)
+		if err != nil {
+			return "", err
+		}
+		caData = clusterCA
+	}
+	return constructKubeconfig(config.Host, userLabel, namespace, token, caData)
+}
+
 // ListAccess handles GET /api/v1/bridge/access
 func (h *AccessHandler) ListAccess(c *gin.Context) {
 	ctx := c.Request.Context()
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
@@ -433,10 +407,7 @@ func (h *AccessHandler) ListAccess(c *gin.Context) {
 		LabelSelector: labelSelector,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "LIST_FAILED",
-			Message: fmt.Sprintf("Failed to list Bridge access users: %v", err),
-		})
+		respondK8sErrorWithMessage(c, "LIST_FAILED", fmt.Sprintf("Failed to list Bridge access users: %v", err), err)
 		return
 	}
 
@@ -489,76 +460,50 @@ func (h *AccessHandler) RevokeAccess(c *gin.Context) {
 		return
 	}
 
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
+	if err != nil {
+		respondK8sError(c, CodeClientNotReady, err)
+		return
+	}
+
+	revokeAccess(c, clientset, namespace, name)
+}
+
+// revokeAccess removes the grant with this base name from the cluster behind
+// clientset.
+func revokeAccess(c *gin.Context, clientset kubernetes.Interface, namespace, name string) {
 	ctx := c.Request.Context()
-	clientset, err := h.k8sService.GetClientset()
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+
+	// Verify the SA has Bridge label before deleting. When the SA is gone,
+	// other objects of the grant may still be there, left by a revocation that
+	// did not finish; each of them is checked for the label on its own.
+	_, lookupErr := k8s.GetAccessServiceAccount(ctx, clientset, namespace, name)
+	if lookupErr != nil && !apierrors.IsNotFound(lookupErr) {
+		respondAccessLookupError(c, namespace, name, "This ServiceAccount is not managed by Bridge and cannot be revoked", lookupErr)
 		return
 	}
 
-	// Derive resource names
-	saName := name + "-sa"
-	roleName := name + "-role"
-	bindingName := name + "-binding"
-	secretName := name + "-token"
+	// A revocation that has started is finished even when the client goes
+	// away. Stopping halfway would leave the ServiceAccount, which goes last,
+	// and with it every token issued for the grant, in place.
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accessRevokeTimeout)
+	defer cancel()
 
-	// Verify the SA has Bridge label before deleting
-	sa, err := clientset.CoreV1().ServiceAccounts(namespace).Get(ctx, saName, metav1.GetOptions{})
-	if err != nil {
-		c.JSON(http.StatusNotFound, ErrorResponse{
-			Error:   "NOT_FOUND",
-			Message: fmt.Sprintf("Bridge access user '%s' not found in namespace '%s'", name, namespace),
-		})
-		return
-	}
-
-	if sa.Labels[LabelManagedBy] != ManagedByBridge {
-		c.JSON(http.StatusForbidden, ErrorResponse{
-			Error:   "NOT_BRIDGE_MANAGED",
-			Message: "This ServiceAccount is not managed by Bridge and cannot be revoked",
-		})
-		return
-	}
-
-	// Delete all resources (ignore errors for individual deletions)
-	var deleteErrors []string
-
-	// Delete Secret
-	if err := clientset.CoreV1().Secrets(namespace).Delete(ctx, secretName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			deleteErrors = append(deleteErrors, fmt.Sprintf("Secret: %v", err))
+	removed, errs := k8s.RevokeAccessGrant(revokeCtx, clientset, namespace, name)
+	if len(errs) > 0 {
+		deleteErrors := make([]string, 0, len(errs))
+		for _, err := range errs {
+			deleteErrors = append(deleteErrors, err.Error())
 		}
-	}
-
-	// Delete RoleBinding
-	if err := clientset.RbacV1().RoleBindings(namespace).Delete(ctx, bindingName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			deleteErrors = append(deleteErrors, fmt.Sprintf("RoleBinding: %v", err))
-		}
-	}
-
-	// Delete Role
-	if err := clientset.RbacV1().Roles(namespace).Delete(ctx, roleName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			deleteErrors = append(deleteErrors, fmt.Sprintf("Role: %v", err))
-		}
-	}
-
-	// Delete ServiceAccount
-	if err := clientset.CoreV1().ServiceAccounts(namespace).Delete(ctx, saName, metav1.DeleteOptions{}); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			deleteErrors = append(deleteErrors, fmt.Sprintf("ServiceAccount: %v", err))
-		}
-	}
-
-	if len(deleteErrors) > 0 {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "PARTIAL_DELETE",
-			Message: fmt.Sprintf("Some resources could not be deleted: %s", strings.Join(deleteErrors, "; ")),
+			Message: fmt.Sprintf("Some resources could not be deleted: %s. Revoke the access again to remove the rest.", strings.Join(deleteErrors, "; ")),
 		})
+		return
+	}
+	if removed == 0 && lookupErr != nil {
+		// Nothing with this name exists at all.
+		respondAccessLookupError(c, namespace, name, "", lookupErr)
 		return
 	}
 
@@ -567,17 +512,30 @@ func (h *AccessHandler) RevokeAccess(c *gin.Context) {
 	})
 }
 
-// constructKubeconfig builds a kubeconfig YAML string
-func (h *AccessHandler) constructKubeconfig(ctx context.Context, userLabel, namespace, token, caCert string) (string, error) {
-	// Get the cluster server URL from the current config
-	config, err := h.k8sService.GetConfig()
-	if err != nil {
-		return "", fmt.Errorf("config not ready: %w", err)
+// respondAccessLookupError answers for a grant whose ServiceAccount could not
+// be used. Only a missing ServiceAccount is "not found"; a cluster that
+// refuses or cannot be reached is reported as such.
+func respondAccessLookupError(c *gin.Context, namespace, name, notManagedMessage string, err error) {
+	switch {
+	case apierrors.IsNotFound(err):
+		c.JSON(http.StatusNotFound, ErrorResponse{
+			Error:   "NOT_FOUND",
+			Message: fmt.Sprintf("Bridge access user '%s' not found in namespace '%s'", name, namespace),
+		})
+	case errors.Is(err, k8s.ErrAccessNotManaged):
+		c.JSON(http.StatusForbidden, ErrorResponse{
+			Error:   "NOT_BRIDGE_MANAGED",
+			Message: notManagedMessage,
+		})
+	default:
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 	}
-	serverURL := config.Host
+}
 
+// constructKubeconfig builds a kubeconfig YAML string
+func constructKubeconfig(serverURL, userLabel, namespace, token string, caCert []byte) (string, error) {
 	// Base64 encode the CA certificate (kubeconfig expects base64 encoded data)
-	caCertBase64 := base64.StdEncoding.EncodeToString([]byte(caCert))
+	caCertBase64 := base64.StdEncoding.EncodeToString(caCert)
 
 	// Build kubeconfig structure
 	kubeconfig := map[string]interface{}{
@@ -650,117 +608,93 @@ func (h *AccessHandler) GetKubeconfig(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-	clientset, err := h.k8sService.GetClientset()
+	// One snapshot: the token and the server address in the kubeconfig must
+	// belong to the same cluster.
+	active, err := h.k8sService.ActiveClient(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	// Derive resource names
-	saName := name + "-sa"
-	secretName := name + "-token"
+	regenerateKubeconfig(c, active.Clientset, active.Config, namespace, name)
+}
+
+// regenerateKubeconfig answers with a kubeconfig for an existing grant in the
+// cluster behind clientset.
+func regenerateKubeconfig(c *gin.Context, clientset kubernetes.Interface, config *rest.Config, namespace, name string) {
+	ctx := c.Request.Context()
 
 	// Verify the SA exists and has Bridge label
-	sa, err := clientset.CoreV1().ServiceAccounts(namespace).Get(ctx, saName, metav1.GetOptions{})
+	sa, err := k8s.GetAccessServiceAccount(ctx, clientset, namespace, name)
 	if err != nil {
-		c.JSON(http.StatusNotFound, ErrorResponse{
-			Error:   "NOT_FOUND",
-			Message: fmt.Sprintf("Bridge access user '%s' not found in namespace '%s'", name, namespace),
-		})
-		return
-	}
-
-	if sa.Labels[LabelManagedBy] != ManagedByBridge {
-		c.JSON(http.StatusForbidden, ErrorResponse{
-			Error:   "NOT_BRIDGE_MANAGED",
-			Message: "This ServiceAccount is not managed by Bridge",
-		})
+		respondAccessLookupError(c, namespace, name, "This ServiceAccount is not managed by Bridge", err)
 		return
 	}
 
 	// Get username and expiration info
 	username := sa.Labels[LabelAccessUser]
-	expiresAt := ""
-	if sa.Annotations != nil {
-		expiresAt = sa.Annotations[AnnotationExpiresAt]
+	if username == "" {
+		username = name
 	}
+	expiresAt := sa.Annotations[AnnotationExpiresAt]
+	isPermanent := expiresAt == ""
 
 	// Check if expired
+	var expiryTime time.Time
 	if expiresAt != "" {
-		expiryTime, err := time.Parse(time.RFC3339, expiresAt)
-		if err == nil && time.Now().After(expiryTime) {
-			c.JSON(http.StatusGone, ErrorResponse{
-				Error:   "TOKEN_EXPIRED",
-				Message: "This access token has expired and is no longer valid",
-			})
-			return
+		if parsed, err := time.Parse(time.RFC3339, expiresAt); err == nil {
+			if !time.Now().Before(parsed) {
+				c.JSON(http.StatusGone, ErrorResponse{
+					Error:   "TOKEN_EXPIRED",
+					Message: "This access token has expired and is no longer valid",
+				})
+				return
+			}
+			expiryTime = parsed
 		}
 	}
 
 	var token string
-	var caCert string
+	var caData []byte
 
-	// Try to get the token from the Secret (for permanent access)
-	secret, err := clientset.CoreV1().Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
-	if err == nil {
-		// Secret exists - use the stored token
-		if t, ok := secret.Data["token"]; ok && len(t) > 0 {
-			token = string(t)
-		}
-		if ca, ok := secret.Data["ca.crt"]; ok && len(ca) > 0 {
-			caCert = string(ca)
+	// Permanent access has a stored token. Temporary access never has one, so
+	// no Secret is looked up for it.
+	if isPermanent {
+		token, caData, err = k8s.StoredAccessToken(ctx, clientset, namespace, name)
+		if err != nil {
+			respondK8sErrorWithMessage(c, "TOKEN_REQUEST_FAILED", fmt.Sprintf("Failed to read the access token: %v", err), err)
+			return
 		}
 	}
 
 	// If no secret token found, generate a new ephemeral token
 	if token == "" {
-		// For temporary access, generate a new ephemeral token
 		// Use remaining time or default to 1 hour
-		var expirationSeconds int64 = 3600 // Default 1 hour
-
-		if expiresAt != "" {
-			expiryTime, err := time.Parse(time.RFC3339, expiresAt)
-			if err == nil {
-				remaining := time.Until(expiryTime).Seconds()
-				if remaining > 0 {
-					expirationSeconds = int64(remaining)
-				}
+		lifetime := time.Hour
+		if !expiryTime.IsZero() {
+			lifetime = time.Until(expiryTime)
+			if lifetime < k8s.MinAccessTokenLifetime {
+				c.JSON(http.StatusUnprocessableEntity, ErrorResponse{
+					Error:   "TOKEN_REQUEST_FAILED",
+					Message: fmt.Sprintf("This access expires in less than %s, which is shorter than any token Kubernetes issues. Create a new access grant instead.", formatMinutes(k8s.MinAccessTokenLifetime)),
+				})
+				return
 			}
 		}
 
-		tokenRequest := &authv1.TokenRequest{
-			Spec: authv1.TokenRequestSpec{
-				ExpirationSeconds: &expirationSeconds,
-			},
-		}
-
-		tokenResponse, err := clientset.CoreV1().ServiceAccounts(namespace).CreateToken(
-			ctx, saName, tokenRequest, metav1.CreateOptions{},
-		)
+		// The kubeconfig stops working when this token does, which may be
+		// before the grant itself expires.
+		var tokenExpiry time.Time
+		token, tokenExpiry, err = k8s.RequestAccessToken(ctx, clientset, namespace, name, lifetime)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{
-				Error:   "TOKEN_REQUEST_FAILED",
-				Message: fmt.Sprintf("Failed to generate ephemeral token: %v", err),
-			})
+			respondK8sErrorWithMessage(c, "TOKEN_REQUEST_FAILED", fmt.Sprintf("Failed to generate ephemeral token: %v", err), err)
 			return
 		}
-		token = tokenResponse.Status.Token
-	}
-
-	// Get CA cert if not already retrieved
-	if caCert == "" {
-		config, configErr := h.k8sService.GetConfig()
-		if configErr == nil {
-			caCert = string(config.CAData)
-		}
+		expiresAt = tokenExpiry.Format(time.RFC3339)
 	}
 
 	// Construct the kubeconfig
-	kubeconfig, err := h.constructKubeconfig(ctx, username, namespace, token, caCert)
+	kubeconfig, err := accessKubeconfig(config, username, namespace, token, caData)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "KUBECONFIG_FAILED",

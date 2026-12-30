@@ -1,8 +1,6 @@
 package handlers
 
 import (
-	"context"
-	"fmt"
 	"net/http"
 	"sort"
 
@@ -23,20 +21,6 @@ func NewClusterHandler(k8sService *k8s.Service) *ClusterHandler {
 	}
 }
 
-// HPAInfo represents a HorizontalPodAutoscaler
-type HPAInfo struct {
-	Name            string `json:"name"`
-	Namespace       string `json:"namespace"`
-	TargetRef       string `json:"targetRef"`
-	TargetKind      string `json:"targetKind"`
-	MinReplicas     int32  `json:"minReplicas"`
-	MaxReplicas     int32  `json:"maxReplicas"`
-	CurrentReplicas int32  `json:"currentReplicas"`
-	DesiredReplicas int32  `json:"desiredReplicas"`
-	Utilization     string `json:"utilization"`
-	Age             string `json:"age"`
-}
-
 // EventInfo represents a Kubernetes Event
 type EventInfo struct {
 	Type            string `json:"type"`
@@ -54,9 +38,9 @@ type EventInfo struct {
 
 // ListHPAResponse response for listing HPAs
 type ListHPAResponse struct {
-	HPAs      []HPAInfo `json:"hpas"`
-	Namespace string    `json:"namespace"`
-	Count     int       `json:"count"`
+	HPAs      []k8s.HPAInfo `json:"hpas"`
+	Namespace string        `json:"namespace"`
+	Count     int           `json:"count"`
 }
 
 // ListEventsResponse response for listing events
@@ -77,71 +61,16 @@ func (h *ClusterHandler) ListHPA(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	hpaList, err := clientset.AutoscalingV2().HorizontalPodAutoscalers(ns).List(context.Background(), metav1.ListOptions{})
+	result, err := k8s.ListHPAs(c.Request.Context(), clientset, ns)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
-	}
-
-	result := make([]HPAInfo, 0, len(hpaList.Items))
-	for _, hpa := range hpaList.Items {
-		// Get min replicas
-		minReplicas := int32(1)
-		if hpa.Spec.MinReplicas != nil {
-			minReplicas = *hpa.Spec.MinReplicas
-		}
-
-		// Get utilization info
-		utilization := ""
-		if len(hpa.Status.CurrentMetrics) > 0 {
-			for _, metric := range hpa.Status.CurrentMetrics {
-				if metric.Resource != nil && metric.Resource.Current.AverageUtilization != nil {
-					current := *metric.Resource.Current.AverageUtilization
-					// Find target for this resource
-					for _, spec := range hpa.Spec.Metrics {
-						if spec.Resource != nil && spec.Resource.Name == metric.Resource.Name {
-							if spec.Resource.Target.AverageUtilization != nil {
-								target := *spec.Resource.Target.AverageUtilization
-								utilization = fmt.Sprintf("%d%% / %d%%", current, target)
-								break
-							}
-						}
-					}
-					if utilization == "" {
-						utilization = fmt.Sprintf("%d%%", current)
-					}
-					break
-				}
-			}
-		}
-		if utilization == "" {
-			utilization = "-"
-		}
-
-		result = append(result, HPAInfo{
-			Name:            hpa.Name,
-			Namespace:       hpa.Namespace,
-			TargetRef:       hpa.Spec.ScaleTargetRef.Name,
-			TargetKind:      hpa.Spec.ScaleTargetRef.Kind,
-			MinReplicas:     minReplicas,
-			MaxReplicas:     hpa.Spec.MaxReplicas,
-			CurrentReplicas: hpa.Status.CurrentReplicas,
-			DesiredReplicas: hpa.Status.DesiredReplicas,
-			Utilization:     utilization,
-			Age:             formatAge(hpa.CreationTimestamp.Time),
-		})
 	}
 
 	displayNs := namespace
@@ -167,26 +96,20 @@ func (h *ClusterHandler) ListEvents(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
 	// Get field selector from query
 	fieldSelector := c.Query("fieldSelector")
 
-	eventList, err := clientset.CoreV1().Events(ns).List(context.Background(), metav1.ListOptions{
+	eventList, err := clientset.CoreV1().Events(ns).List(c.Request.Context(), metav1.ListOptions{
 		FieldSelector: fieldSelector,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 

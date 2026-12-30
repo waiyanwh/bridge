@@ -1,0 +1,52 @@
+/*
+ * React Flow ships its chrome in fixed light colours. These rules put the parts the map uses on
+ * the app's tokens, so they follow the theme. Scoped to the map; loaded after React Flow's own sheet.
+ */
+.topology-map .react-flow__attribution {
+  background: hsl(var(--surface) / 0.85);
+  border-top-right-radius: 0.25rem;
+}
+
+.topology-map .react-flow__attribution a {
+  color: hsl(var(--muted-foreground));
+}
+
+.topology-map .react-flow__minimap {
+  background-color: hsl(var(--surface-raised));
+  border: 1px solid hsl(var(--border));
+  border-radius: 0.375rem;
+  overflow: hidden;
+}
+
+/* Handles only anchor the lines; nothing can be connected by hand. */
+.topology-map .react-flow__handle {
+  min-width: 0;
+  min-height: 0;
+  width: 1px;
+  height: 1px;
+  border: 0;
+  background: transparent;
+}
+
+.topology-map .react-flow__handle-left {
+  left: 0;
+}
+
+.topology-map .react-flow__handle-right {
+  right: 0;
+}
+
+/* A finger on the map moves the map; the browser must not start scrolling the page instead. */
+.topology-map .react-flow {
+  touch-action: none;
+}
+
+/* Dragging anywhere moves the map, also on a node. Only the buttons inside nodes are clickable. */
+.topology-map .react-flow__node {
+  cursor: inherit;
+}
+
+.topology-map .react-flow__edge {
+  cursor: inherit;
+  pointer-events: none;
+}

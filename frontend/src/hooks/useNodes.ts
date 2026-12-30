@@ -1,9 +1,6 @@
-import { useQuery } from '@tanstack/react-query'
 import { fetchNodes, type NodesResponse } from '@/api'
+import { useClusterQuery } from './useClusterQuery'
 
 export function useNodes() {
-    return useQuery<NodesResponse, Error>({
-        queryKey: ['nodes'],
-        queryFn: fetchNodes,
-    })
+    return useClusterQuery<NodesResponse>({ queryKey: ['nodes'], queryFn: fetchNodes })
 }

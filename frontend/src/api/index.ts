@@ -1,4 +1,17 @@
+export * from './client'
+export * from './cluster'
+export * from './system'
 export * from './pods'
+export * from './workloads'
+export * from './config'
+export * from './network'
+export * from './storage'
+export * from './rbac'
+export * from './events'
+export * from './tunnels'
+export * from './helm'
+export * from './access'
+export * from './topology'
 export * from './yaml'
 export * from './resourcequotas'
 export * from './crd'
@@ -6,4 +19,3 @@ export * from './aws'
 
 // Re-export types from @/types for convenience
 export type { Pod, PodDetail, NodeInfo } from '@/types'
-

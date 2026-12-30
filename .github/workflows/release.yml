@@ -5,86 +5,178 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 env:
-  GO_VERSION: '1.21'
   NODE_VERSION: '20'
 
 jobs:
-  release:
-    name: Build and Release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
+  # The web application is the same for every binary: build it once.
+  frontend:
+    name: Web application
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: backend/go.sum
-
-      - name: Get version from tag
-        id: version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Build Frontend
+      - name: Build
+        working-directory: frontend
         run: |
-          cd frontend
           npm ci
           npm run build
-          echo "✅ Frontend built successfully"
-          ls -la dist/
 
-      - name: Copy Frontend to Backend
-        run: |
-          rm -rf backend/dist
-          cp -r frontend/dist backend/dist
-          echo "✅ Frontend assets embedded"
-
-      - name: Build Binaries
-        env:
-          CGO_ENABLED: 0
-          VERSION: ${{ steps.version.outputs.VERSION }}
-        run: |
-          mkdir -p bin
-          cd backend
-          
-          LDFLAGS="-s -w -X main.Version=${VERSION}"
-          
-          echo "🐧 Building for Linux (amd64)..."
-          GOOS=linux GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o ../bin/bridge-linux-amd64 .
-          
-          echo "🐧 Building for Linux (arm64)..."
-          GOOS=linux GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o ../bin/bridge-linux-arm64 .
-          
-          echo "🍎 Building for macOS (amd64)..."
-          GOOS=darwin GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o ../bin/bridge-darwin-amd64 .
-          
-          echo "🍎 Building for macOS (arm64)..."
-          GOOS=darwin GOARCH=arm64 go build -ldflags="${LDFLAGS}" -o ../bin/bridge-darwin-arm64 .
-          
-          echo "🪟 Building for Windows (amd64)..."
-          GOOS=windows GOARCH=amd64 go build -ldflags="${LDFLAGS}" -o ../bin/bridge-windows-amd64.exe .
-          
-          echo "✅ All binaries built successfully"
-          ls -lh ../bin/
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
+      - uses: actions/upload-artifact@v4
         with:
-          files: bin/*
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # The single-file `bridge` binary that serves the web application to a browser.
+  cli:
+    name: Command-line binaries
+    needs: frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: backend/dist
+
+      - name: Test
+        working-directory: backend
+        run: go test ./...
+
+      - name: Build
+        working-directory: backend
+        env:
+          CGO_ENABLED: '0'
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p ../bin
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.BuildTime=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            suffix=""
+            if [ "$os" = "windows" ]; then suffix=".exe"; fi
+            echo "Building bridge for $os/$arch"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "../bin/bridge-$os-$arch$suffix" .
+          done
+          ls -lh ../bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli
+          path: bin/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # The desktop app: the same server inside a native window. backend/desktop is
+  # a Go module of its own; backend/desktop/package.sh does the work.
+  desktop:
+    name: Desktop app (${{ matrix.name }})
+    needs: frontend
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            runner: macos-latest
+            target: macos
+          - name: Windows
+            # Cross-compiled: the Windows build needs no C toolchain.
+            runner: ubuntu-24.04
+            target: windows
+          - name: Linux amd64
+            runner: ubuntu-24.04
+            target: linux
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
+            target: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/desktop/go.mod
+          cache-dependency-path: backend/desktop/go.sum
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Install GTK and WebKitGTK headers
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
+
+      - name: Install NSIS
+        if: matrix.target == 'windows'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nsis
+
+      - name: Test
+        run: make desktop-test
+
+      - name: Package
+        env:
+          VERSION: ${{ github.ref_name }}
+          SKIP_FRONTEND: '1'
+          # Optional: a "Developer ID Application: ..." identity that is already
+          # in the runner's keychain. Without it the app is signed ad hoc and
+          # macOS warns when a downloaded copy is first opened.
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: ./backend/desktop/package.sh ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}-${{ runner.arch }}
+          path: |
+            bin/desktop/*.dmg
+            bin/desktop/*.exe
+            bin/desktop/*.deb
+            bin/desktop/*.rpm
+            bin/desktop/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish release
+    needs: [cli, desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: '{cli,desktop-*}'
+          merge-multiple: true
+
+      - name: List files
+        run: ls -lh release
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') || contains(github.ref, '-alpha') }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,87 +1,54 @@
+import type { StatusTone } from '@/lib/status'
 import { cn } from '@/lib/utils'
 
-type StatusType = 'success' | 'warning' | 'error' | 'default' | 'info'
-
 interface StatusDotProps {
-    status: StatusType
+    /** Status colour; neutral when omitted. */
+    tone?: StatusTone
     label: string
     className?: string
-    /** Show with background wrapper (pill style) */
+    /** Render as a tinted pill instead of a plain dot and label. */
     withBackground?: boolean
 }
 
-// Dot colors for each status
-const dotColors: Record<StatusType, string> = {
-    success: 'bg-emerald-500',
-    warning: 'bg-amber-500',
-    error: 'bg-red-500',
-    info: 'bg-blue-500',
-    default: 'bg-zinc-400',
+const dotColors: Record<StatusTone, string> = {
+    success: 'bg-status-success',
+    warning: 'bg-status-warning',
+    danger: 'bg-status-danger',
+    info: 'bg-status-info',
+    neutral: 'bg-status-neutral',
 }
 
-// Text colors for each status (darker for light theme visibility)
-const textColors: Record<StatusType, string> = {
-    success: 'text-emerald-700 dark:text-emerald-400',
-    warning: 'text-amber-700 dark:text-amber-400',
-    error: 'text-red-700 dark:text-red-400',
-    info: 'text-blue-700 dark:text-blue-400',
-    default: 'text-muted-foreground',
+const textColors: Record<StatusTone, string> = {
+    success: 'text-status-success',
+    warning: 'text-status-warning',
+    danger: 'text-status-danger',
+    info: 'text-status-info',
+    neutral: 'text-muted-foreground',
 }
 
-// Background colors for pill style (higher opacity for visibility)
-const bgColors: Record<StatusType, string> = {
-    success: 'bg-emerald-100 dark:bg-emerald-500/20',
-    warning: 'bg-amber-100 dark:bg-amber-500/20',
-    error: 'bg-red-100 dark:bg-red-500/20',
-    info: 'bg-blue-100 dark:bg-blue-500/20',
-    default: 'bg-muted',
+const pillColors: Record<StatusTone, string> = {
+    success: 'bg-status-success/10',
+    warning: 'bg-status-warning/10',
+    danger: 'bg-status-danger/10',
+    info: 'bg-status-info/10',
+    neutral: 'bg-muted',
 }
 
-export function StatusDot({ status, label, className, withBackground = false }: StatusDotProps) {
-    const content = (
-        <div className={cn('flex items-center gap-2', className)}>
-            {/* Dot */}
-            <div className={cn('h-2 w-2 rounded-full shrink-0', dotColors[status])} />
-            {/* Label */}
-            <span className={cn('text-sm font-medium', withBackground ? textColors[status] : 'text-foreground')}>
+export function StatusDot({ tone, label, className, withBackground = false }: StatusDotProps) {
+    const resolved = tone ?? 'neutral'
+    return (
+        <span
+            className={cn(
+                'inline-flex max-w-full items-center gap-2',
+                withBackground && cn('rounded-full px-2.5 py-0.5', pillColors[resolved]),
+                className
+            )}
+        >
+            <span className={cn('h-2 w-2 shrink-0 rounded-full', dotColors[resolved])} aria-hidden="true" />
+            {/* The label can be cut short in a narrow column; the tooltip keeps the whole text reachable. */}
+            <span className={cn('truncate text-sm font-medium', withBackground ? textColors[resolved] : 'text-foreground')} title={label}>
                 {label}
             </span>
-        </div>
+        </span>
     )
-
-    if (withBackground) {
-        return (
-            <div className={cn(
-                'inline-flex items-center rounded-full px-2.5 py-0.5',
-                bgColors[status]
-            )}>
-                {content}
-            </div>
-        )
-    }
-
-    return content
-}
-
-// Helper to convert pod status to StatusType
-export function getPodStatusType(status: string): StatusType {
-    const normalized = status.toLowerCase()
-
-    if (normalized === 'running' || normalized === 'succeeded' || normalized === 'completed') {
-        return 'success'
-    }
-    if (normalized === 'pending' || normalized === 'terminating' || normalized.includes('init')) {
-        return 'warning'
-    }
-    if (
-        normalized === 'failed' ||
-        normalized === 'error' ||
-        normalized.includes('error') ||
-        normalized === 'crashloopbackoff' ||
-        normalized === 'imagepullbackoff'
-    ) {
-        return 'error'
-    }
-
-    return 'default'
 }

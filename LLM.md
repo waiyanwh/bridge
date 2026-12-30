@@ -31,34 +31,51 @@
 ```text
 /
 ├── backend/
-│   ├── main.go                 # Entry point. Sets up Gin router & K8s service.
+│   ├── main.go                 # CLI entry point: flags, then internal/server.
+│   ├── embed.go                # Embeds backend/dist (the built web application).
+│   ├── dev.sh                  # Runs the backend for development.
 │   ├── internal/
+│   │   ├── server/             # Builds the HTTP server: middleware, routes, static files, shutdown.
 │   │   ├── api/
-│   │   │   ├── router.go       # Route definitions grouping handlers
-│   │   │   └── handlers/       # HTTP Handlers (Logic layer)
-│   │   │       ├── cluster.go  # K8s resources (Pods, Events, etc.)
-│   │   │       ├── aws_sso.go  # AWS SSO & Context Mapping logic
-│   │   │       └── ...
-│   │   └── k8s/
-│   │       ├── service.go      # Core Service struct. Wraps client-go.
-│   │       ├── client.go       # Client creation & config loading.
-│   │       └── manager.go      # Context/Cluster management.
-│   └── types/                  # Shared Go structs (often mirrored in TS)
+│   │   │   ├── router.go       # Every route, under /api/v1.
+│   │   │   ├── middleware/     # Host and origin checks, session auth, context guard, body limits.
+│   │   │   └── handlers/       # HTTP/WebSocket handlers: bind, call a service, map errors.
+│   │   │       ├── pods.go, workloads.go, network.go, ...
+│   │   │       ├── aws_sso.go  # Bridge-managed AWS SSO and context mappings.
+│   │   │       ├── system.go   # Version info and desktop-shell integration.
+│   │   │       └── errors.go   # Kubernetes error -> HTTP status and stable code.
+│   │   ├── k8s/                # client-go operations and the shared, context-aware client.
+│   │   ├── aws/                # SSO sessions, token storage, EKS token generation (aws/eks).
+│   │   ├── streams/            # Registry of open log/exec streams (closed on context switch).
+│   │   ├── protection/         # Protected contexts: name rule, user overrides, timed unlocks.
+│   │   ├── mcp/                # Read-only MCP server for AI agents (`bridge mcp`, stdio only).
+│   │   ├── tunnel/             # In-process port forwards.
+│   │   └── janitor/            # Cleans up expired Bridge-managed access grants.
+│   └── desktop/                # Desktop app: a separate Go module (Wails v3) around internal/server.
+│       ├── main.go, shell.go, shellenv*.go, windowstate.go, frontend.go
+│       ├── package.sh          # Builds and packages for macOS, Windows and Linux.
+│       └── build/              # Icons, Info.plist, Windows resources and installer, Linux packaging.
 │
 ├── frontend/
-│   ├── src/
-│   │   ├── api/                # Fetch wrappers (e.g., pods.ts, nodes.ts)
-│   │   ├── hooks/              # React Query hooks (e.g., useCluster.ts)
-│   │   ├── store/              # Zustand stores (useNamespaceStore)
-│   │   ├── components/         # React components
-│   │   │   ├── ui/             # Shadcn UI primitives
-│   │   │   ├── pods/           # Feature-specific (PodDetailSheet, etc.)
-│   │   │   └── ...
-│   │   ├── pages/              # Page views (PodsPage, NodesPage)
-│   │   └── types/              # TS interfaces (mirrors backend structs)
-│   └── index.css               # Tailwind directives
+│   ├── scripts/mock-api.mjs    # Stand-in backend with fixtures, for UI work without a cluster.
+│   └── src/
+│       ├── api/                # Transport (client.ts) and one module per domain.
+│       ├── hooks/              # TanStack Query hooks (useClusterQuery, usePods, ...).
+│       ├── store/              # Zustand stores for UI state (namespace, layout).
+│       ├── context/            # Cluster, theme and settings providers.
+│       ├── routes.tsx          # The route table: path, label, icon, lazy page.
+│       ├── components/
+│       │   ├── ui/             # Primitives (button, sheet, data-table, ...).
+│       │   ├── layout/         # Sidebar, top bar, namespace picker, error boundaries.
+│       │   ├── resource/       # Shared list/detail building blocks (columns, cells, ResourceSheet).
+│       │   └── pods/, workloads/, network/, storage/, ...   # Feature components.
+│       ├── pages/              # One file per route.
+│       ├── lib/                # Formatting, status tones, theme, clipboard, desktop shell.
+│       ├── types/              # Shared API types.
+│       └── index.css           # Design tokens, motion classes, base styles.
 │
-└── dev.sh                      # Helper script to run backend backend
+├── Makefile                    # build, release, desktop-* targets.
+└── .github/workflows/release.yml   # Tag builds: CLI binaries and desktop apps.
 ```
 
 ## Critical Workflows
@@ -75,7 +92,7 @@ Data flows from K8s to the UI in a strict path:
 ### 2. AWS SSO Authentication Flow
 Bridge handles AWS Auth internally to avoid external dependencies.
 -   **Start:** User triggers login via UI (`IntegrationSettings.tsx` -> `aws_sso.go`).
--   **Device Code:** Backend calls `sso.StartDeviceAuthorization`.
+-   **Device Code:** Backend calls `sso.StartDeviceAuthorization`. The device code and client secret stay in backend memory; the browser gets an `authorizationId` that completes the sign-in once.
 -   **Token:** Backend polls `sso.CreateToken`.
 -   **Mapping:** `MapContext` handler links a K8s Context (e.g., `arn:aws:eks...`) to an AWS Role.
 -   **EKS Access:** When accessing a cluster, `k8s/client.go` uses the mapped AWS credentials to generate a **native EKS Bearer Token** (signed URL) to authenticate with the K8s API server.
@@ -98,6 +115,9 @@ Bridge handles AWS Auth internally to avoid external dependencies.
 
 ## Operational Commands
 
--   **Run Dev (Backend):** `./dev.sh` (or `go run main.go`)
+-   **Run Dev (Backend):** `./backend/dev.sh`
 -   **Run Dev (Frontend):** `cd frontend && npm run dev`
--   **Build Binary:** `./build.sh`
+-   **Mock API (no cluster):** `cd frontend && PORT=18090 npm run mock`, with `BRIDGE_API_URL=http://127.0.0.1:18090` in `frontend/.env.local`
+-   **Checks:** `cd frontend && npm run lint && npm test && npm run build`; `cd backend && go test ./internal/...`
+-   **Build Binary:** `make build`
+-   **Build Desktop App:** `make desktop` (see `backend/desktop/package.sh`)

@@ -1,82 +1,96 @@
-import { useState } from 'react'
-import { RefreshCw, AlertCircle, AlertTriangle } from 'lucide-react'
-import { useQueryClient } from '@tanstack/react-query'
-import { useEvents } from '@/hooks'
-import { useNamespaceStore } from '@/store'
+import { useMemo, useState } from 'react'
+import { Bell } from 'lucide-react'
+import {
+    EVENT_NOUN,
+    EVENTS_NEWEST_FIRST,
+    EventCard,
+    EventDetailSheet,
+    eventColumns,
+    eventColumnsAllNamespaces,
+    eventKey,
+    eventRowLabel,
+    eventSearchText,
+    isWarningEvent,
+    toEventRows,
+} from '@/components/events'
 import { Button } from '@/components/ui/button'
-import { EventsTable } from '@/components/events/EventsTable'
+import { DataTable } from '@/components/ui/data-table'
+import { Label } from '@/components/ui/label'
+import { PageHeader, RefreshButton } from '@/components/ui/page-header'
+import { Switch } from '@/components/ui/switch'
+import { ALL_NAMESPACES, useActiveNamespace, useEvents, useUrlDetailSelection } from '@/hooks'
+
+const WARNING_NOUN = { one: 'warning', other: 'warnings' }
 
 export function EventsPage() {
-    const queryClient = useQueryClient()
-    const { selectedNamespace } = useNamespaceStore()
-    const namespace = selectedNamespace === 'all' ? '' : selectedNamespace
-    const { data, isLoading, isError, isFetching } = useEvents(namespace)
+    const { apiNamespace, namespace, isAll, scope, setNamespace } = useActiveNamespace()
+    const query = useEvents(apiNamespace)
     const [warningsOnly, setWarningsOnly] = useState(false)
 
-    const handleRefresh = () => {
-        queryClient.invalidateQueries({ queryKey: ['events', namespace] })
-    }
-
-    // Filter events
-    const filteredEvents = data?.events.filter(event =>
-        !warningsOnly || event.type === 'Warning'
-    ) || []
-
-    const warningCount = data?.events.filter(e => e.type === 'Warning').length || 0
+    const events = query.data?.events
+    const rows = useMemo(() => (events ? toEventRows(events) : undefined), [events])
+    const shown = useMemo(() => (warningsOnly ? rows?.filter(isWarningEvent) : rows), [rows, warningsOnly])
+    // Looked up among all events, so the open one is not reported as gone when the filter hides it.
+    const selection = useUrlDetailSelection(rows, eventKey)
+    const hiddenByFilter = (rows?.length ?? 0) - (shown?.length ?? 0)
+    const where = isAll ? 'this cluster' : namespace
 
     return (
-        <div className="space-y-6">
-            {/* Page Header */}
-            <div className="flex items-center justify-between">
-                <div>
-                    <h1 className="text-2xl font-semibold tracking-tight">Events</h1>
-                    <p className="text-sm text-muted-foreground">
-                        {data
-                            ? `${filteredEvents.length} events${selectedNamespace === 'all' ? ' across all namespaces' : ` in "${selectedNamespace}"`}`
-                            : 'Loading...'}
-                    </p>
-                </div>
-                <div className="flex items-center gap-2">
-                    <Button
-                        variant={warningsOnly ? "destructive" : "outline"}
-                        size="sm"
-                        onClick={() => setWarningsOnly(!warningsOnly)}
-                        className="gap-2"
-                    >
-                        <AlertTriangle className="h-4 w-4" />
-                        {warningsOnly ? `Warnings (${warningCount})` : 'Show Warnings Only'}
-                    </Button>
-                    <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={handleRefresh}
-                        disabled={isFetching}
-                        className="gap-2"
-                    >
-                        <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
-                        Refresh
-                    </Button>
-                </div>
-            </div>
+        <>
+            <PageHeader
+                title="Events"
+                description={`What Kubernetes reported in the last hour or so ${scope}.`}
+                actions={<RefreshButton onRefresh={() => query.refetch()} />}
+            />
 
-            {/* Content */}
-            {isLoading && (
-                <div className="flex items-center justify-center py-12">
-                    <RefreshCw className="h-6 w-6 animate-spin text-muted-foreground" />
-                </div>
-            )}
+            <DataTable
+                data={shown}
+                query={query}
+                columns={isAll ? eventColumnsAllNamespaces : eventColumns}
+                keyExtractor={eventKey}
+                itemName={warningsOnly ? WARNING_NOUN : EVENT_NOUN}
+                searchValue={eventSearchText}
+                searchPlaceholder="Search events…"
+                defaultSort={EVENTS_NEWEST_FIRST}
+                onRowClick={selection.select}
+                selectedKey={selection.selectedKey}
+                rowLabel={eventRowLabel}
+                mobileRender={(event) => <EventCard event={event} showNamespace={isAll} />}
+                toolbar={
+                    <div className="flex h-11 shrink-0 items-center gap-2 sm:h-9">
+                        <Switch id="events-warnings-only" checked={warningsOnly} onCheckedChange={setWarningsOnly} />
+                        <Label htmlFor="events-warnings-only" className="flex h-full cursor-pointer items-center font-normal">
+                            Warnings only
+                        </Label>
+                    </div>
+                }
+                empty={warningsOnly && hiddenByFilter > 0 ? {
+                    icon: Bell,
+                    title: `No warnings in ${where}`,
+                    description: 'Nothing recorded here in the last hour or so is a warning.',
+                    action: (
+                        <Button variant="outline" size="sm" onClick={() => setWarningsOnly(false)}>
+                            Show all events
+                        </Button>
+                    ),
+                } : {
+                    icon: Bell,
+                    title: `No events in ${where}`,
+                    description: 'Kubernetes keeps events for about an hour. Nothing has been recorded since then.',
+                    action: isAll ? undefined : (
+                        <Button variant="outline" size="sm" onClick={() => setNamespace(ALL_NAMESPACES)}>
+                            Show all namespaces
+                        </Button>
+                    ),
+                }}
+            />
 
-            {isError && (
-                <div className="flex items-center gap-3 rounded-lg border border-destructive/50 bg-destructive/10 p-4">
-                    <AlertCircle className="h-5 w-5 text-destructive" />
-                    <p className="text-destructive">Failed to load Events</p>
-                </div>
-            )}
-
-            {!isLoading && !isError && data && (
-                <EventsTable events={filteredEvents} />
-            )}
-        </div>
+            <EventDetailSheet
+                event={selection.item}
+                open={selection.open}
+                onOpenChange={selection.setOpen}
+                isGone={selection.isGone}
+            />
+        </>
     )
 }
-

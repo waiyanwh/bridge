@@ -1,30 +1,30 @@
-import { useQuery } from '@tanstack/react-query'
 import {
-    fetchServices,
     fetchIngresses,
     fetchNetworkPolicies,
-    type ServicesResponse,
+    fetchServices,
     type IngressesResponse,
-    type NetworkPoliciesResponse
+    type NetworkPoliciesResponse,
+    type ServicesResponse,
 } from '@/api'
+import { useClusterQuery } from './useClusterQuery'
 
-export function useServices(namespace: string = 'default') {
-    return useQuery<ServicesResponse, Error>({
+export function useServices(namespace: string) {
+    return useClusterQuery<ServicesResponse>({
         queryKey: ['services', namespace],
-        queryFn: () => fetchServices(namespace),
+        queryFn: (signal) => fetchServices(namespace, signal),
     })
 }
 
-export function useIngresses(namespace: string = 'default') {
-    return useQuery<IngressesResponse, Error>({
+export function useIngresses(namespace: string) {
+    return useClusterQuery<IngressesResponse>({
         queryKey: ['ingresses', namespace],
-        queryFn: () => fetchIngresses(namespace),
+        queryFn: (signal) => fetchIngresses(namespace, signal),
     })
 }
 
-export function useNetworkPolicies(namespace: string = 'default') {
-    return useQuery<NetworkPoliciesResponse, Error>({
+export function useNetworkPolicies(namespace: string) {
+    return useClusterQuery<NetworkPoliciesResponse>({
         queryKey: ['networkpolicies', namespace],
-        queryFn: () => fetchNetworkPolicies(namespace),
+        queryFn: (signal) => fetchNetworkPolicies(namespace, signal),
     })
 }

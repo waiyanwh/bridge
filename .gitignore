@@ -17,6 +17,10 @@ frontend/dist/
 
 # Backend embedded frontend (copied during build)
 backend/dist/
+backend/desktop/dist/
+
+# Windows resources generated while building the desktop app
+backend/desktop/*.syso
 
 # Compiled binaries
 backend/bridge

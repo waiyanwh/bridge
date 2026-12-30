@@ -35,7 +35,7 @@ Bridge provides RBAC-scoped kubeconfig generation, built-in expiration cleanup, 
 - **Context Mapping** — Link Kubernetes contexts to AWS SSO roles
 - **Native EKS Tokens** — Bypasses `aws-iam-authenticator` entirely
 - **Isolated Credentials** — Stored in `~/.bridge/`, not `~/.aws/config`
-- **Smart Re-authentication** — Auto-triggers login when session expires
+- **Self-Renewing Sign-In** — Sign in once; Bridge renews it until your IAM Identity Center session ends
 
 ```
 ✅ [Auth] Bridge Identity used for context: prod-cluster -> 123456789/AdministratorAccess
@@ -106,6 +106,30 @@ Open **http://localhost:8080** in your browser.
 
 > **Note:** Bridge uses your local `~/.kube/config` to connect to clusters. Make sure you have a valid kubeconfig.
 
+Bridge listens on `127.0.0.1` only. It acts with your own cluster and AWS credentials and has no user accounts, so it is not meant to be reached from other machines. See **Configuration** below before changing that.
+
+### Desktop app
+
+The same Bridge in its own window, without a terminal or a browser tab. Each release also carries:
+
+| Platform | Download |
+|----------|----------|
+| macOS (Apple Silicon and Intel) | `Bridge-<version>-macos-universal.dmg` |
+| Windows (installer, x64 and ARM64) | `Bridge-<version>-windows-setup.exe` |
+| Windows (portable) | `Bridge-<version>-windows-amd64.exe`, `Bridge-<version>-windows-arm64.exe` |
+| Debian / Ubuntu | `bridge-desktop_*.deb` |
+| Fedora / RHEL | `bridge-desktop-*.rpm` |
+| Other Linux | `bridge-desktop-<version>-linux-<arch>.tar.gz` (unpack, run `./install.sh`) |
+
+What to know:
+
+- **Same clusters as your terminal.** On macOS and Linux the app reads the environment of your login shell when it starts, so `KUBECONFIG`, `PATH` and AWS settings match what `kubectl` sees.
+- **Private to you.** The app serves itself on a loopback port and gives its own window a random session token; another browser or process on the machine cannot use it.
+- **Windows** needs the WebView2 runtime, which Windows 11 includes; the installer adds it when it is missing.
+- **Linux** needs GTK 4 and WebKitGTK 6.0 (`libgtk-4-1`, `libwebkitgtk-6.0-4`); the packages declare them.
+- **Unsigned builds.** Unless a release was signed with a Developer ID, macOS asks for confirmation the first time (right-click the app, then Open) and Windows SmartScreen shows "More info → Run anyway".
+- **Logs.** Start the app's executable from a terminal to see the server log.
+
 ---
 
 ## 🔗 AWS SSO Setup
@@ -122,6 +146,8 @@ Region: us-east-1
 ### 2. Complete Device Authorization
 
 Bridge displays a user code (e.g., `WDJM-QDJS`). Click to open AWS and authorize.
+
+The sign-in renews itself until your IAM Identity Center session ends; then Bridge asks you to sign in again. How long that session lasts is set by your organisation's Identity Center administrator, not by Bridge.
 
 ### 3. Sync Accounts
 
@@ -151,8 +177,8 @@ kubectl get pods  # ✅ Uses Bridge's native EKS token
 
 ### Prerequisites
 
-- Go 1.21+
-- Node.js 18+
+- Go 1.24+ (the desktop app in `backend/desktop` needs Go 1.26+)
+- Node.js 20+
 - npm
 
 ### Development
@@ -163,14 +189,29 @@ git clone https://github.com/yourusername/bridge.git
 cd bridge
 
 # Start frontend dev server (Terminal 1)
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 
 # Start backend (Terminal 2)
-cd backend && go run .
+./backend/dev.sh
 ```
 
 Frontend runs on `http://localhost:3000` with hot reload.
-Backend API runs on `http://localhost:8080`.
+Backend API runs on `http://localhost:8080`; `backend/dev.sh` allows the dev server's origin for you.
+
+To work on the interface without a cluster, run the mock API instead of the backend. It serves realistic fixtures (long names, failing pods, empty namespaces) and never touches a cluster:
+
+```bash
+cd frontend
+PORT=18090 npm run mock                                       # Terminal 2
+echo 'BRIDGE_API_URL=http://127.0.0.1:18090' > .env.local     # point the dev server at it
+```
+
+Checks:
+
+```bash
+cd frontend && npm run lint && npm test && npm run build
+cd backend && go test ./internal/...
+```
 
 ### Production Build
 
@@ -184,22 +225,80 @@ make release
 ls -la bin/
 ```
 
+### Desktop App Build
+
+The desktop app lives in `backend/desktop`, a Go module of its own built on [Wails](https://wails.io) v3. It embeds the same web application and runs the same server in-process.
+
+```bash
+make desktop            # the app for the machine you are on
+make desktop-macos      # Bridge.app (universal) + .dmg          (needs macOS)
+make desktop-windows    # .exe for x64 and ARM64; installer when makensis is installed (any host)
+make desktop-linux      # .deb, .rpm, .tar.gz (on Linux; elsewhere it builds inside Docker)
+make desktop-test       # unit tests of the desktop shell
+ls -la bin/desktop/
+```
+
+Set `MACOS_SIGN_IDENTITY` to a Developer ID to sign the macOS build for distribution; without it the app is signed ad hoc. Tagging `v*` builds and publishes all of the above through `.github/workflows/release.yml`.
+
 ---
 
 ## 🎛️ Configuration
 
-| Environment Variable | Default | Description |
-|---------------------|---------|-------------|
-| `PORT` | `8080` | HTTP server port |
-| `KUBECONFIG` | `~/.kube/config` | Path to kubeconfig file |
+| Environment Variable | Flag | Default | Description |
+|---------------------|------|---------|-------------|
+| `PORT` | `-port` | `8080` | HTTP server port |
+| `BRIDGE_HOST` | `-host` | `127.0.0.1` | Address to listen on |
+| `BRIDGE_AUTH` | `-auth` | off | `1` requires a session: Bridge prints a one-time sign-in link at startup |
+| `BRIDGE_ALLOWED_ORIGINS` | `-allowed-origins` | none | Extra origins (comma-separated) allowed to change data and open streams |
+| `BRIDGE_ALLOWED_HOSTS` | `-allowed-hosts` | none | Extra host names (comma-separated) Bridge answers to |
+| `KUBECONFIG` | | `~/.kube/config` | Path to the kubeconfig file, or several paths separated as for `kubectl` (`:`, on Windows `;`), which are merged |
+
+Bridge can reveal secrets, open shells in pods and change workloads with your credentials. Its defaults keep that on your machine:
+
+- It listens on loopback only and answers only to `localhost` / `127.0.0.1` host names, which blocks DNS-rebinding attacks.
+- Requests that change anything, and log/terminal streams, must come from Bridge's own page; other websites open in your browser cannot drive it.
+- Secret values are only sent when you use Reveal; Secrets cannot be opened in the YAML editor.
+- A YAML edit is refused when the object changed after you opened it, instead of overwriting the other change.
+- Every cluster request names the context it was made for. If the active context changed in the meantime (another tab, another window), the request is refused instead of running against the wrong cluster. Open log and terminal streams are closed on a context switch.
+
+Listening on another address (`-host 0.0.0.0`) exposes all of this to the network. Bridge warns when you do it; use `-auth` at the very least, and put it behind TLS. On such an address Bridge answers to `localhost` and IP addresses only: to open it by a host name, list the name in `-allowed-hosts`.
 
 ### Data Directories
 
 | Directory | Purpose |
 |-----------|---------|
-| `~/.bridge/tokens/` | SSO access tokens |
+| `~/.bridge/tokens/` | SSO access and refresh tokens, with the client registration that renews them |
 | `~/.bridge/sessions/` | SSO session metadata |
 | `~/.bridge/context-mappings.json` | Context → AWS role mappings |
+| `~/.bridge/desktop/window.json` | Desktop app window size and position |
+| `~/.bridge/context-protection.json` | Which contexts you protected or unprotected yourself |
+| `~/.bridge/mcp-audit.log` | One line per tool call an AI agent made through `bridge mcp` |
+
+### Protected contexts
+
+Bridge refuses every change to a protected cluster until you unlock it: scale, restart, YAML apply, access grants and the pod shell. Reading always works, and so do logs, port forwards and secret reveal.
+
+- A context is protected when its name contains `prod`, or `prd` as a whole word. Change that per context under **Settings → Protected contexts**.
+- A locked action opens an unlock dialog: type the cluster's name and pick 5, 15, 30 or 60 minutes. The context relocks by itself, or at once with **Lock now**. A restart relocks everything.
+- While a protected context is locked, Bridge's background cleanup of expired access grants skips it too.
+
+This guards against mistakes, not against someone who has access to your computer.
+
+### AI agents (MCP)
+
+`bridge mcp` runs a read-only [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout, so an AI agent can investigate your clusters with the same sign-ins Bridge uses. It opens no network port.
+
+```json
+{"mcpServers": {"bridge": {"command": "/path/to/bridge", "args": ["mcp", "--contexts", "staging,production"]}}}
+```
+
+With the desktop app, the command is the app's own executable, for example `/Applications/Bridge.app/Contents/MacOS/Bridge`.
+
+- **Read-only by construction.** There are 22 tools (pods, logs, events, workloads, services, nodes, config maps, Helm releases, YAML of an object and more) and none can change anything. Underneath, the server's cluster connection refuses every request that is not a read, and it never returns a Secret's values.
+- **Every call names its context.** The agent cannot switch the context your Bridge window is on. `--contexts` (or `BRIDGE_MCP_CONTEXTS`) limits it to the contexts you list; `list_contexts` tells it which ones are protected.
+- **Audit log.** Each call is recorded in `~/.bridge/mcp-audit.log` (tool, context, namespace, name, outcome), never its output.
+- **Environment.** The server uses the environment the agent starts it with. If your kubeconfig is not at the default path, or it needs a credential helper on your `PATH`, set `KUBECONFIG` and `PATH` in the agent's MCP configuration.
+- **What it can still see.** Logs, config map values and plain environment values are returned as they are. If secrets are stored there, the agent reads them.
 
 ---
 
@@ -310,6 +409,7 @@ All state lives in Kubernetes — Bridge itself is completely stateless.
 | Backend | Go, Gin, client-go, aws-sdk-go-v2 |
 | Frontend | React 18, TypeScript, Vite |
 | Styling | Tailwind CSS, shadcn/ui |
+| Desktop app | Wails v3 (system webview) |
 | State | TanStack Query, Zustand |
 | Visualization | ReactFlow, Dagre |
 

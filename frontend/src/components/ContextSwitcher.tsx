@@ -1,254 +1,176 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { ChevronDown, Check, Server, AlertCircle, Loader2, Search } from 'lucide-react'
+import { useState } from 'react'
+import { AlertTriangle, Check, ChevronsUpDown, Loader2, Lock, Server, Unlock } from 'lucide-react'
+import { ProtectionMark } from '@/components/protection/ProtectionMark'
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Tooltip } from '@/components/ui/tooltip'
+import { useActiveContextInfo, useCluster } from '@/context/ClusterContext'
+import { useProtectionGate } from '@/context/ProtectionContext'
+import { useSwitchContext } from '@/hooks'
+import { describeContext } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-const API_BASE = '/api/v1'
-
-interface ContextInfo {
-    name: string
-    cluster: string
-    user: string
-    namespace: string
-    isCurrent: boolean
+interface ContextSwitcherProps {
+    /** False in the collapsed sidebar, where only the icon fits. */
+    expanded?: boolean
+    className?: string
 }
 
-interface ContextState {
-    contexts: ContextInfo[]
-    currentContext: string
-    currentCluster: string
-    currentServer: string
-    isLoading: boolean
-    isSwitching: boolean
-    error: string | null
-}
+const triggerBase =
+    'motion-press flex items-center rounded-md text-left text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-surface'
 
-export function ContextSwitcher({ isExpanded }: { isExpanded: boolean }) {
-    const [state, setState] = useState<ContextState>({
-        contexts: [],
-        currentContext: '',
-        currentCluster: '',
-        currentServer: '',
-        isLoading: true,
-        isSwitching: false,
-        error: null,
-    })
-    const [isOpen, setIsOpen] = useState(false)
-    const [searchQuery, setSearchQuery] = useState('')
-    const searchInputRef = useRef<HTMLInputElement>(null)
+/** Shows which cluster Bridge is connected to and switches between the contexts in the kubeconfig. */
+export function ContextSwitcher({ expanded = true, className }: ContextSwitcherProps) {
+    const [open, setOpen] = useState(false)
+    const { context, contexts, cluster, isLoading, error, refetch } = useCluster()
+    const active = useActiveContextInfo()
+    const { locked } = useProtectionGate()
+    const switchContext = useSwitchContext()
+    const switchingTo = switchContext.isPending ? switchContext.variables : undefined
 
-    const fetchContexts = useCallback(async () => {
-        try {
-            const response = await fetch(`${API_BASE}/contexts`)
-            if (!response.ok) throw new Error('Failed to fetch contexts')
-            const data = await response.json()
-            setState(prev => ({
-                ...prev,
-                contexts: data.contexts || [],
-                currentContext: data.currentContext,
-                currentCluster: data.currentCluster,
-                currentServer: data.currentServer,
-                isLoading: false,
-                error: null,
-            }))
-        } catch (err) {
-            setState(prev => ({
-                ...prev,
-                isLoading: false,
-                error: err instanceof Error ? err.message : 'Unknown error',
-            }))
-        }
-    }, [])
+    const handleOpenChange = (next: boolean) => {
+        // Stay open while a switch is running, so its outcome is always seen.
+        if (!next && switchContext.isPending) return
+        if (!next) switchContext.reset()
+        setOpen(next)
+    }
 
-    useEffect(() => {
-        fetchContexts()
-    }, [fetchContexts])
-
-    // Clear search when dropdown closes and focus input when opens
-    useEffect(() => {
-        if (isOpen) {
-            // Focus the search input after a small delay to ensure it's rendered
-            setTimeout(() => {
-                searchInputRef.current?.focus()
-            }, 50)
-        } else {
-            setSearchQuery('')
-        }
-    }, [isOpen])
-
-    const handleSwitch = async (contextName: string) => {
-        if (contextName === state.currentContext) {
-            setIsOpen(false)
+    const handleSelect = (name: string) => {
+        if (name === context) {
+            handleOpenChange(false)
             return
         }
-
-        setState(prev => ({ ...prev, isSwitching: true }))
-
-        try {
-            const response = await fetch(`${API_BASE}/contexts/switch`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ contextName }),
-            })
-
-            if (!response.ok) {
-                const data = await response.json()
-                throw new Error(data.message || 'Failed to switch context')
-            }
-
-            // Refresh contexts to get updated state
-            await fetchContexts()
-            setIsOpen(false)
-
-            // Reload the page to refresh all data
-            window.location.reload()
-        } catch (err) {
-            setState(prev => ({
-                ...prev,
-                isSwitching: false,
-                error: err instanceof Error ? err.message : 'Unknown error',
-            }))
-        }
+        switchContext.mutate(name, {
+            onSuccess: () => {
+                switchContext.reset()
+                setOpen(false)
+            },
+        })
     }
 
-    // Filter contexts based on search query
-    const filteredContexts = state.contexts.filter(ctx => {
-        if (!searchQuery.trim()) return true
-        const query = searchQuery.toLowerCase()
-        return ctx.name.toLowerCase().includes(query) ||
-            ctx.cluster.toLowerCase().includes(query)
-    })
+    if (isLoading) {
+        return expanded
+            ? <Skeleton className={cn('h-11 w-full', className)} />
+            : <Skeleton className={cn('h-9 w-9', className)} />
+    }
 
-    if (state.isLoading) {
-        return (
-            <div className="px-3 py-2">
-                <div className="flex items-center gap-2 text-muted-foreground">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    {isExpanded && <span className="text-xs">Loading...</span>}
-                </div>
-            </div>
+    if (error) {
+        const retry = (
+            <button
+                type="button"
+                onClick={refetch}
+                aria-label="Bridge isn't responding. Retry"
+                className={cn(triggerBase, 'text-status-danger', expanded ? 'h-11 w-full gap-2.5 px-2.5' : 'h-9 w-9 justify-center', className)}
+            >
+                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                {expanded ? (
+                    <span className="min-w-0">
+                        <span className="block truncate font-medium">Bridge isn't responding</span>
+                        <span className="block truncate text-xs text-muted-foreground">Retry</span>
+                    </span>
+                ) : null}
+            </button>
         )
+        return expanded ? retry : <Tooltip content="Bridge isn't responding. Retry" side="right" asChild>{retry}</Tooltip>
     }
 
-    if (state.error) {
-        return (
-            <div className="px-3 py-2">
-                <div className="flex items-center gap-2 text-red-400">
-                    <AlertCircle className="h-4 w-4" />
-                    {isExpanded && <span className="text-xs truncate">{state.error}</span>}
-                </div>
-            </div>
-        )
-    }
-
-    // Display cluster name from API (not context name)
-    const displayName = state.currentCluster || state.currentContext || 'Unknown'
-    const contextName = state.currentContext || ''
+    const label = context ? describeContext(context, cluster) : { title: 'No cluster selected', detail: '' }
+    const title = label.title
+    const protection = !active?.protected ? '' : locked ? 'Protected' : 'Unlocked'
+    const ProtectionIcon = locked ? Lock : Unlock
+    const trigger = (
+        <PopoverTrigger asChild>
+            <button
+                type="button"
+                role="combobox"
+                aria-expanded={open}
+                aria-label={context ? `Cluster: ${title}. ${protection ? `${protection}. ` : ''}Switch cluster` : 'Choose a cluster'}
+                title={context || undefined}
+                className={cn(triggerBase, expanded ? 'h-11 w-full gap-2.5 px-2.5' : 'relative h-9 w-9 justify-center', className)}
+            >
+                <Server className={cn('h-4 w-4 shrink-0', context ? 'text-primary' : 'text-muted-foreground')} aria-hidden="true" />
+                {protection && !expanded ? (
+                    // The word is in the tooltip and in the top bar.
+                    <span className="absolute bottom-0.5 right-0.5 rounded-full bg-surface p-0.5" aria-hidden="true">
+                        <ProtectionIcon className={cn('h-2.5 w-2.5', locked ? 'text-status-info' : 'text-status-warning')} />
+                    </span>
+                ) : null}
+                {expanded ? (
+                    <>
+                        <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium leading-5">{title}</span>
+                            {label.detail || protection ? (
+                                <span className="flex items-center gap-1.5 text-[0.6875rem] leading-4 text-muted-foreground">
+                                    <ProtectionMark info={active} />
+                                    <span className="truncate">{label.detail}</span>
+                                </span>
+                            ) : null}
+                        </span>
+                        <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    </>
+                ) : null}
+            </button>
+        </PopoverTrigger>
+    )
 
     return (
-        <div className="relative">
-            {/* Switching Overlay */}
-            {state.isSwitching && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-                    <div className="flex flex-col items-center gap-3 text-white">
-                        <Loader2 className="h-10 w-10 animate-spin" />
-                        <span className="text-lg font-medium">Switching cluster...</span>
-                    </div>
-                </div>
+        <Popover open={open} onOpenChange={handleOpenChange}>
+            {expanded ? trigger : (
+                <Tooltip content={open ? null : [title, protection].filter(Boolean).join(' · ')} side="right" asChild>{trigger}</Tooltip>
             )}
-
-            {/* Context Button - uses shadcn accent for hover */}
-            <button
-                onClick={() => setIsOpen(!isOpen)}
-                className={cn(
-                    "w-full flex items-center gap-2 px-3 py-2 rounded-md transition-colors",
-                    "hover:bg-accent text-left",
-                    isOpen && "bg-accent"
-                )}
+            <PopoverContent
+                side={expanded ? 'bottom' : 'right'}
+                align="start"
+                className="w-[min(24rem,calc(100vw-2rem))] p-0"
             >
-                <div className="h-8 w-8 shrink-0 rounded-md bg-gradient-to-br from-emerald-500/20 to-teal-500/20 border border-emerald-500/30 flex items-center justify-center">
-                    <Server className="h-4 w-4 text-emerald-400" />
-                </div>
-                {isExpanded && (
-                    <>
-                        <div className="flex-1 min-w-0">
-                            <div className="text-sm font-medium truncate">{displayName}</div>
-                            <div className="text-xs text-muted-foreground truncate">{contextName}</div>
-                        </div>
-                        <ChevronDown className={cn(
-                            "h-4 w-4 text-muted-foreground transition-transform",
-                            isOpen && "rotate-180"
-                        )} />
-                    </>
-                )}
-            </button>
-
-            {/* Dropdown */}
-            {isOpen && (
-                <>
-                    {/* Backdrop */}
-                    <div
-                        className="fixed inset-0 z-40"
-                        onClick={() => setIsOpen(false)}
-                    />
-
-                    {/* Menu - uses shadcn popover colors (solid background) */}
-                    <div className={cn(
-                        "absolute z-50 mt-1 rounded-lg border border-border bg-popover shadow-xl overflow-hidden",
-                        isExpanded ? "left-0 right-0" : "left-full ml-2 top-0 w-72"
-                    )}>
-                        {/* Search Input - Sticky */}
-                        <div className="sticky top-0 px-3 py-2 border-b border-border bg-popover">
-                            <div className="relative">
-                                <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-                                <input
-                                    ref={searchInputRef}
-                                    type="text"
-                                    placeholder="Search clusters..."
-                                    value={searchQuery}
-                                    onChange={(e) => setSearchQuery(e.target.value)}
-                                    className="w-full pl-8 pr-3 py-1.5 text-sm bg-muted border border-border rounded-md placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-emerald-500/50 focus:border-emerald-500/50"
-                                />
-                            </div>
-                        </div>
-
-                        {/* Context List */}
-                        <div className="max-h-60 overflow-y-auto py-1">
-                            {filteredContexts.length === 0 ? (
-                                <div className="px-3 py-4 text-center text-sm text-muted-foreground">
-                                    No clusters found
-                                </div>
-                            ) : (
-                                filteredContexts.map(ctx => (
-                                    <button
-                                        key={ctx.name}
-                                        onClick={() => handleSwitch(ctx.name)}
-                                        className={cn(
-                                            "w-full flex items-center gap-2 px-3 py-2 text-left transition-colors",
-                                            "hover:bg-accent",
-                                            ctx.isCurrent && "bg-accent"
-                                        )}
+                <Command loop>
+                    <CommandInput placeholder="Search clusters…" aria-label="Search clusters" spellCheck={false} />
+                    <CommandList className="max-h-[min(22rem,50dvh)]">
+                        <CommandEmpty>
+                            {contexts.length === 0 ? 'Your kubeconfig has no contexts.' : 'No cluster matches.'}
+                        </CommandEmpty>
+                        <CommandGroup heading="Kubeconfig contexts">
+                            {contexts.map((entry) => {
+                                const isCurrent = entry.name === context
+                                const isSwitching = entry.name === switchingTo
+                                const entryLabel = describeContext(entry.name, entry.cluster)
+                                return (
+                                    <CommandItem
+                                        key={entry.name}
+                                        value={`${entry.name} ${entry.cluster}`}
+                                        disabled={Boolean(switchingTo)}
+                                        onSelect={() => handleSelect(entry.name)}
+                                        className="gap-2.5"
+                                        title={entry.name}
                                     >
-                                        <div className="w-4 h-4 flex items-center justify-center">
-                                            {ctx.isCurrent && <Check className="h-4 w-4 text-emerald-400" />}
-                                        </div>
-                                        <div className="flex-1 min-w-0">
-                                            <div className={cn(
-                                                "text-sm font-medium truncate",
-                                                ctx.isCurrent && "text-emerald-400"
-                                            )}>
-                                                {ctx.name}
-                                            </div>
-                                            <div className="text-xs text-muted-foreground truncate">
-                                                {ctx.cluster}
-                                            </div>
-                                        </div>
-                                    </button>
-                                ))
-                            )}
-                        </div>
-                    </div>
-                </>
-            )}
-        </div>
+                                        <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden="true">
+                                            {isSwitching
+                                                ? <Loader2 className="h-4 w-4 animate-spin" />
+                                                : isCurrent ? <Check className="h-4 w-4 text-primary" /> : null}
+                                        </span>
+                                        <span className="min-w-0 flex-1">
+                                            <span className="block truncate font-medium">{entryLabel.title}</span>
+                                            {entryLabel.detail || entry.protected ? (
+                                                <span className="flex items-center gap-1.5 text-[0.6875rem] text-muted-foreground">
+                                                    <ProtectionMark info={entry} />
+                                                    <span className="truncate">{entryLabel.detail}</span>
+                                                </span>
+                                            ) : null}
+                                        </span>
+                                        {isCurrent ? <span className="shrink-0 text-xs text-muted-foreground">Connected</span> : null}
+                                    </CommandItem>
+                                )
+                            })}
+                        </CommandGroup>
+                    </CommandList>
+                    {switchContext.isError ? (
+                        <p role="alert" className="border-t px-3 py-2 text-sm text-status-danger [overflow-wrap:anywhere]">
+                            {switchContext.error.message}
+                        </p>
+                    ) : null}
+                </Command>
+            </PopoverContent>
+        </Popover>
     )
 }

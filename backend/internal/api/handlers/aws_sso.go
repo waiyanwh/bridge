@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/waiyan/bridge/internal/aws"
-	"github.com/waiyan/bridge/internal/aws/eks"
 	"github.com/waiyan/bridge/internal/k8s"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
@@ -21,13 +21,17 @@ import (
 type AWSSSOHandler struct {
 	k8sService *k8s.Service
 	ssoClient  *aws.SSOClient
+	// reloadContext rebuilds the active connection if it is to the named
+	// context. Replaced in tests.
+	reloadContext func(ctx context.Context, contextName string) (reloaded bool, err error)
 }
 
 // NewAWSSSOHandler creates a new AWSSSOHandler
 func NewAWSSSOHandler(k8sService *k8s.Service) *AWSSSOHandler {
 	return &AWSSSOHandler{
-		k8sService: k8sService,
-		ssoClient:  aws.NewSSOClient(),
+		k8sService:    k8sService,
+		ssoClient:     aws.NewSSOClient(),
+		reloadContext: k8sService.GetManager().ReloadActiveContext,
 	}
 }
 
@@ -46,26 +50,21 @@ type DeviceAuthResponse struct {
 	VerificationUriComplete string `json:"verificationUriComplete"`
 	ExpiresIn               int32  `json:"expiresIn"`
 	Interval                int32  `json:"interval"`
-	DeviceCode              string `json:"deviceCode"`
-	ClientId                string `json:"clientId"`
-	ClientSecret            string `json:"clientSecret"`
+	// AuthorizationId is passed to the complete call. The device code and the
+	// client secret it stands for are not sent to the browser.
+	AuthorizationId string `json:"authorizationId"`
 }
 
 // CompleteAuthRequest is the request for completing device authorization
 type CompleteAuthRequest struct {
-	StartUrl     string `json:"startUrl" binding:"required"`
-	Region       string `json:"region" binding:"required"`
-	DeviceCode   string `json:"deviceCode" binding:"required"`
-	ClientId     string `json:"clientId" binding:"required"`
-	ClientSecret string `json:"clientSecret" binding:"required"`
+	AuthorizationId string `json:"authorizationId" binding:"required"`
 }
 
 // TokenResponse is returned after successful authorization
 type TokenResponse struct {
-	Success     bool      `json:"success"`
-	Message     string    `json:"message"`
-	ExpiresAt   time.Time `json:"expiresAt"`
-	AccessToken string    `json:"accessToken,omitempty"` // Only for internal use
+	Success   bool      `json:"success"`
+	Message   string    `json:"message"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 // AddSessionRequest is the request for adding a new SSO session
@@ -84,6 +83,12 @@ type SessionResponse struct {
 	TokenExpiry *time.Time             `json:"tokenExpiry,omitempty"`
 	LastSynced  *time.Time             `json:"lastSynced,omitempty"`
 	Accounts    []AccountWithRolesResp `json:"accounts,omitempty"`
+	// Renewable is true when Bridge renews the sign-in by itself. TokenExpiry
+	// is then only when the current access token ends, not the sign-in.
+	Renewable bool `json:"renewable,omitempty"`
+	// SessionEnded is true when such a sign-in cannot be renewed any more. When
+	// that happened is not known.
+	SessionEnded bool `json:"sessionEnded,omitempty"`
 }
 
 // AccountWithRolesResp represents an account with its roles
@@ -108,6 +113,32 @@ type MapContextRequest struct {
 	RoleName    string `json:"roleName" binding:"required"`
 }
 
+// SyncSessionResponse is returned after the accounts of a session were loaded
+type SyncSessionResponse struct {
+	Success       bool   `json:"success"`
+	Message       string `json:"message"`
+	AccountsCount int    `json:"accountsCount"`
+	// FailedAccounts are accounts AWS listed but whose roles could not be
+	// read. Those with previousRolesKept are still part of the session, with
+	// the roles of an earlier sync; the others are missing from it.
+	FailedAccounts []aws.FailedAccount `json:"failedAccounts"`
+}
+
+func syncResponse(message string, session *aws.SSOSession, failed []aws.FailedAccount) SyncSessionResponse {
+	if failed == nil {
+		failed = []aws.FailedAccount{} // an array in the API, never null
+	}
+	return SyncSessionResponse{Success: true, Message: message, AccountsCount: len(session.Accounts), FailedAccounts: failed}
+}
+
+// MappingChangeResponse is returned after a context mapping was stored or
+// deleted. The change is kept whatever became of the connection.
+type MappingChangeResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	ConnectionResult
+}
+
 // ContextMappingResponse represents a context mapping
 type ContextMappingResponse struct {
 	ContextName string    `json:"contextName"`
@@ -126,6 +157,10 @@ type ContextMappingsResponse struct {
 }
 
 // ================== Handlers ==================
+
+// CodeTokenStoreFailed is returned when AWS approved a sign-in but Bridge could
+// not save its token, so the user is not signed in.
+const CodeTokenStoreFailed = "TOKEN_STORE_FAILED"
 
 // StartDeviceAuth handles POST /api/v1/aws/sso/device/start
 // Initiates the device authorization flow
@@ -157,9 +192,7 @@ func (h *AWSSSOHandler) StartDeviceAuth(c *gin.Context) {
 		VerificationUriComplete: result.VerificationUriComplete,
 		ExpiresIn:               result.ExpiresIn,
 		Interval:                result.Interval,
-		DeviceCode:              result.DeviceCode,
-		ClientId:                result.ClientId,
-		ClientSecret:            result.ClientSecret,
+		AuthorizationId:         result.ID,
 	})
 }
 
@@ -179,21 +212,9 @@ func (h *AWSSSOHandler) CompleteDeviceAuth(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Minute)
 	defer cancel()
 
-	result, err := h.ssoClient.PollForToken(
-		ctx,
-		req.DeviceCode,
-		req.ClientId,
-		req.ClientSecret,
-		req.Region,
-		req.StartUrl,
-		5,   // interval
-		300, // expiresIn (5 minutes)
-	)
+	result, err := h.ssoClient.CompleteDeviceAuthorization(ctx, req.AuthorizationId)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, ErrorResponse{
-			Error:   "TOKEN_CREATION_FAILED",
-			Message: err.Error(),
-		})
+		respondDeviceAuthError(c, err)
 		return
 	}
 
@@ -202,6 +223,27 @@ func (h *AWSSSOHandler) CompleteDeviceAuth(c *gin.Context) {
 		Message:   "Successfully authenticated",
 		ExpiresAt: result.ExpiresAt,
 	})
+}
+
+// respondDeviceAuthError answers for a sign-in that did not complete.
+func respondDeviceAuthError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, aws.ErrDeviceAuthorizationNotFound):
+		c.JSON(http.StatusNotFound, ErrorResponse{
+			Error:   "AUTHORIZATION_NOT_FOUND",
+			Message: "This AWS sign-in is no longer active. Start it again to get a new code.",
+		})
+	case errors.Is(err, aws.ErrTokenNotStored):
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   CodeTokenStoreFailed,
+			Message: err.Error() + ". Check that Bridge can write there, then sign in again.",
+		})
+	default:
+		c.JSON(http.StatusUnauthorized, ErrorResponse{
+			Error:   "TOKEN_CREATION_FAILED",
+			Message: err.Error(),
+		})
+	}
 }
 
 // CheckAuthStatus handles GET /api/v1/aws/sso/device/status
@@ -228,6 +270,7 @@ func (h *AWSSSOHandler) CheckAuthStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"isLoggedIn":  status.IsLoggedIn,
 		"tokenExpiry": status.TokenExpiry,
+		"renewable":   status.Renewable,
 	})
 }
 
@@ -246,7 +289,7 @@ func (h *AWSSSOHandler) AddSession(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
 	defer cancel()
 
-	session, err := h.ssoClient.SyncSession(ctx, req.SessionName, req.StartUrl, req.Region)
+	session, failed, err := h.ssoClient.SyncSession(ctx, req.SessionName, req.StartUrl, req.Region)
 	if err != nil {
 		// Check if it's a login required error
 		if isLoginRequiredError(err) {
@@ -269,11 +312,7 @@ func (h *AWSSSOHandler) AddSession(c *gin.Context) {
 		fmt.Printf("Warning: failed to generate Bridge config: %v\n", err)
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success":       true,
-		"message":       fmt.Sprintf("Session '%s' added with %d accounts", req.SessionName, len(session.Accounts)),
-		"accountsCount": len(session.Accounts),
-	})
+	c.JSON(http.StatusOK, syncResponse(fmt.Sprintf("Session '%s' added with %d accounts", req.SessionName, len(session.Accounts)), session, failed))
 }
 
 // ListSessions handles GET /api/v1/aws/sso/sessions
@@ -320,6 +359,9 @@ func (h *AWSSSOHandler) ListSessions(c *gin.Context) {
 			TokenExpiry: tokenExpiry,
 			LastSynced:  lastSynced,
 			Accounts:    accounts,
+
+			Renewable:    status != nil && status.Renewable,
+			SessionEnded: status != nil && status.SessionEnded,
 		})
 	}
 
@@ -354,7 +396,7 @@ func (h *AWSSSOHandler) SyncSession(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
 	defer cancel()
 
-	session, err := h.ssoClient.SyncSession(ctx, sessionName, existingSession.StartUrl, existingSession.Region)
+	session, failed, err := h.ssoClient.SyncSession(ctx, sessionName, existingSession.StartUrl, existingSession.Region)
 	if err != nil {
 		if isLoginRequiredError(err) {
 			c.JSON(http.StatusUnauthorized, ErrorResponse{
@@ -373,11 +415,7 @@ func (h *AWSSSOHandler) SyncSession(c *gin.Context) {
 	// Regenerate Bridge config
 	h.ssoClient.GenerateBridgeConfig(c.Request.Context())
 
-	c.JSON(http.StatusOK, gin.H{
-		"success":       true,
-		"message":       fmt.Sprintf("Session '%s' synced with %d accounts", sessionName, len(session.Accounts)),
-		"accountsCount": len(session.Accounts),
-	})
+	c.JSON(http.StatusOK, syncResponse(fmt.Sprintf("Session '%s' synced with %d accounts", sessionName, len(session.Accounts)), session, failed))
 }
 
 // DeleteSession handles DELETE /api/v1/aws/sso/sessions/:name
@@ -393,6 +431,13 @@ func (h *AWSSSOHandler) DeleteSession(c *gin.Context) {
 	}
 
 	if err := h.ssoClient.DeleteSession(sessionName); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.JSON(http.StatusNotFound, ErrorResponse{
+				Error:   "SESSION_NOT_FOUND",
+				Message: fmt.Sprintf("Session '%s' not found", sessionName),
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "DELETE_FAILED",
 			Message: err.Error(),
@@ -409,7 +454,17 @@ func (h *AWSSSOHandler) DeleteSession(c *gin.Context) {
 	})
 }
 
-// MapContext handles POST /api/v1/aws/sso/context-mapping
+// applyMapping makes a stored or deleted mapping take effect when its context
+// is the active one: the connection was built with the previous identity.
+//
+// The mapping has already changed, so the reload is not cancelled together with
+// the request; otherwise closing the page would leave the old identity in use.
+// ReloadActiveContext limits how long it takes.
+func (h *AWSSSOHandler) applyMapping(c *gin.Context, contextName string) ConnectionResult {
+	return connectionResult(h.reloadContext(context.WithoutCancel(c.Request.Context()), contextName))
+}
+
+// MapContext handles POST /api/v1/aws/sso/bridge/context-mapping
 // Maps a Kubernetes context to an AWS SSO role
 func (h *AWSSSOHandler) MapContext(c *gin.Context) {
 	var req MapContextRequest
@@ -450,18 +505,25 @@ func (h *AWSSSOHandler) MapContext(c *gin.Context) {
 		return
 	}
 
-	// Update kubeconfig to use Bridge's config
-	if err := h.updateKubeconfigForBridge(req.ContextName, session); err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBECONFIG_UPDATE_FAILED",
-			Message: err.Error(),
+	// Update kubeconfig to use Bridge's config. Bridge itself does not need
+	// that edit, so the stored mapping is applied also when it failed.
+	updateErr := h.updateKubeconfigForBridge(req.ContextName, session)
+	connection := h.applyMapping(c, req.ContextName)
+	if updateErr != nil {
+		c.JSON(http.StatusInternalServerError, struct {
+			ErrorResponse
+			ConnectionResult
+		}{
+			ErrorResponse{Error: "KUBECONFIG_UPDATE_FAILED", Message: updateErr.Error()},
+			connection,
 		})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": fmt.Sprintf("Context '%s' mapped to %s/%s", req.ContextName, req.AccountId, req.RoleName),
+	c.JSON(http.StatusOK, MappingChangeResponse{
+		Success:          true,
+		Message:          fmt.Sprintf("Context '%s' mapped to %s/%s", req.ContextName, req.AccountId, req.RoleName),
+		ConnectionResult: connection,
 	})
 }
 
@@ -514,7 +576,7 @@ func (h *AWSSSOHandler) ListContextMappings(c *gin.Context) {
 	})
 }
 
-// DeleteContextMapping handles DELETE /api/v1/aws/sso/context-mapping/*contextName
+// DeleteContextMapping handles DELETE /api/v1/aws/sso/bridge/context-mapping/*contextName
 // Removes a context mapping
 // Uses wildcard (*) to handle context names containing slashes (e.g., ARNs like arn:aws:eks:region:account:cluster/name)
 func (h *AWSSSOHandler) DeleteContextMapping(c *gin.Context) {
@@ -541,15 +603,38 @@ func (h *AWSSSOHandler) DeleteContextMapping(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": fmt.Sprintf("Mapping for context '%s' deleted", contextName),
+	c.JSON(http.StatusOK, MappingChangeResponse{
+		Success:          true,
+		Message:          fmt.Sprintf("Mapping for context '%s' deleted", contextName),
+		ConnectionResult: h.applyMapping(c, contextName),
 	})
+}
+
+// userOfContext returns the name of the user entry of a context and the
+// kubeconfig file that defines it. KUBECONFIG may list several files, and the
+// context and its user need not be in the same one.
+func userOfContext(contextName string) (userName, kubeconfigPath string, err error) {
+	config, err := clientcmd.NewDefaultClientConfigLoadingRules().Load()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to load kubeconfig: %w", err)
+	}
+	ctx, exists := config.Contexts[contextName]
+	if !exists {
+		return "", "", fmt.Errorf("context '%s' not found", contextName)
+	}
+	user, exists := config.AuthInfos[ctx.AuthInfo]
+	if !exists {
+		return "", "", fmt.Errorf("user '%s' not found", ctx.AuthInfo)
+	}
+	return ctx.AuthInfo, user.LocationOfOrigin, nil
 }
 
 // updateKubeconfigForBridge updates the kubeconfig to use Bridge's managed config
 func (h *AWSSSOHandler) updateKubeconfigForBridge(contextName string, session *aws.SSOSession) error {
-	kubeconfigPath := getKubeconfigPath()
+	userName, kubeconfigPath, err := userOfContext(contextName)
+	if err != nil {
+		return err
+	}
 
 	// Create backup
 	if err := createBackup(kubeconfigPath); err != nil {
@@ -562,21 +647,15 @@ func (h *AWSSSOHandler) updateKubeconfigForBridge(contextName string, session *a
 		return fmt.Errorf("failed to load kubeconfig: %w", err)
 	}
 
-	// Find the context
-	ctx, exists := config.Contexts[contextName]
-	if !exists {
-		return fmt.Errorf("context '%s' not found", contextName)
-	}
-
 	// Find the user
-	user, exists := config.AuthInfos[ctx.AuthInfo]
+	user, exists := config.AuthInfos[userName]
 	if !exists {
-		return fmt.Errorf("user '%s' not found", ctx.AuthInfo)
+		return fmt.Errorf("user '%s' not found", userName)
 	}
 
 	// Check if this user has exec config
 	if user.Exec == nil {
-		return fmt.Errorf("user '%s' does not have exec config", ctx.AuthInfo)
+		return fmt.Errorf("user '%s' does not have exec config", userName)
 	}
 
 	// Update exec env to use Bridge's config
@@ -608,8 +687,11 @@ func (h *AWSSSOHandler) updateKubeconfigForBridge(contextName string, session *a
 
 // Helper to check for login required errors
 func isLoginRequiredError(err error) bool {
-	if err == nil {
-		return false
+	if err == nil || errors.Is(err, aws.ErrRenewalFailed) {
+		return false // the sign-in is still there; trying again is enough
+	}
+	if errors.Is(err, aws.ErrSignInRequired) {
+		return true
 	}
 	errStr := err.Error()
 	return strings.Contains(errStr, "no valid token") ||
@@ -622,273 +704,4 @@ func isLoginRequiredError(err error) bool {
 func GetBridgeConfigPath() string {
 	homeDir, _ := os.UserHomeDir()
 	return filepath.Join(homeDir, ".bridge", "aws", "config")
-}
-
-// GenerateEKSTokenRequest is the request body for generating an EKS token
-type GenerateEKSTokenRequest struct {
-	SessionName string `json:"sessionName" binding:"required"`
-	AccountID   string `json:"accountId" binding:"required"`
-	RoleName    string `json:"roleName" binding:"required"`
-	ClusterName string `json:"clusterName" binding:"required"`
-	Region      string `json:"region" binding:"required"`
-}
-
-// GenerateEKSToken handles POST /api/v1/aws/sso/eks-token
-// Generates a native EKS bearer token without needing aws-iam-authenticator
-func (h *AWSSSOHandler) GenerateEKSToken(c *gin.Context) {
-	var req GenerateEKSTokenRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, ErrorResponse{
-			Error:   "INVALID_REQUEST",
-			Message: err.Error(),
-		})
-		return
-	}
-
-	// Get credentials from Bridge's SSO storage
-	creds, profileName, err := h.ssoClient.GenerateProfileCredentials(
-		c.Request.Context(),
-		req.SessionName,
-		req.AccountID,
-		req.RoleName,
-	)
-	if err != nil {
-		if isLoginRequiredError(err) {
-			c.JSON(http.StatusUnauthorized, ErrorResponse{
-				Error:   "SSO_LOGIN_REQUIRED",
-				Message: "Please login to AWS SSO first",
-			})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "CREDENTIAL_ERROR",
-			Message: err.Error(),
-		})
-		return
-	}
-
-	// Generate native EKS token
-	token, expiresAt, err := generateEKSTokenNative(
-		c.Request.Context(),
-		creds.AccessKeyId,
-		creds.SecretAccessKey,
-		creds.SessionToken,
-		req.ClusterName,
-		req.Region,
-	)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "TOKEN_GENERATION_FAILED",
-			Message: err.Error(),
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"token":       token,
-		"expiresAt":   expiresAt,
-		"profileName": profileName,
-	})
-}
-
-// generateEKSTokenNative uses the native EKS token generator
-func generateEKSTokenNative(ctx context.Context, accessKeyID, secretAccessKey, sessionToken, clusterName, region string) (string, time.Time, error) {
-	return eks.GenerateTokenForContext(ctx, accessKeyID, secretAccessKey, sessionToken, clusterName, region)
-}
-
-// DebugContextAuth handles GET /api/v1/aws/sso/debug/:contextName
-// Returns detailed debugging information for a specific context's auth setup
-func (h *AWSSSOHandler) DebugContextAuth(c *gin.Context) {
-	contextName := c.Param("contextName")
-	// Gin wildcard parameters include the leading slash, so strip it
-	if strings.HasPrefix(contextName, "/") {
-		contextName = contextName[1:]
-	}
-
-	if contextName == "" {
-		c.JSON(http.StatusBadRequest, ErrorResponse{
-			Error:   "MISSING_CONTEXT",
-			Message: "Context name is required",
-		})
-		return
-	}
-
-	storage := aws.NewStorage()
-	debug := make(map[string]interface{})
-
-	// 1. Check context mapping
-	mapping, mappingErr := storage.GetContextMapping(contextName)
-	if mappingErr != nil {
-		debug["contextMapping"] = map[string]interface{}{
-			"found": false,
-			"error": mappingErr.Error(),
-		}
-	} else {
-		debug["contextMapping"] = map[string]interface{}{
-			"found":       true,
-			"sessionName": mapping.SessionName,
-			"accountId":   mapping.AccountId,
-			"roleName":    mapping.RoleName,
-			"region":      mapping.Region,
-			"startUrl":    mapping.StartUrl,
-			"updatedAt":   mapping.UpdatedAt,
-		}
-
-		// 2. Check session
-		session, sessionErr := storage.GetSession(mapping.SessionName)
-		if sessionErr != nil {
-			debug["session"] = map[string]interface{}{
-				"found": false,
-				"error": sessionErr.Error(),
-			}
-		} else {
-			debug["session"] = map[string]interface{}{
-				"found":         true,
-				"name":          session.Name,
-				"startUrl":      session.StartUrl,
-				"region":        session.Region,
-				"lastSynced":    session.LastSynced,
-				"tokenExpiry":   session.TokenExpiry,
-				"accountsCount": len(session.Accounts),
-			}
-		}
-
-		// 3. Check token
-		token, tokenErr := storage.GetToken(mapping.StartUrl)
-		if tokenErr != nil {
-			debug["token"] = map[string]interface{}{
-				"found": false,
-				"error": tokenErr.Error(),
-			}
-		} else {
-			isExpired := token.ExpiresAt.Before(time.Now())
-			debug["token"] = map[string]interface{}{
-				"found":     true,
-				"expiresAt": token.ExpiresAt,
-				"isExpired": isExpired,
-				"tokenType": token.TokenType,
-				"region":    token.Region,
-				"startUrl":  token.StartUrl,
-				// Don't expose actual token
-				"hasAccessToken": token.AccessToken != "",
-			}
-
-			// 4. If token is valid, try to get credentials
-			if !isExpired {
-				creds, profileName, credsErr := h.ssoClient.GenerateProfileCredentials(
-					c.Request.Context(),
-					mapping.SessionName,
-					mapping.AccountId,
-					mapping.RoleName,
-				)
-				if credsErr != nil {
-					debug["credentials"] = map[string]interface{}{
-						"fetched": false,
-						"error":   credsErr.Error(),
-					}
-				} else {
-					debug["credentials"] = map[string]interface{}{
-						"fetched":     true,
-						"profileName": profileName,
-						"accessKeyId": creds.AccessKeyId[:10] + "...",
-						"expiration":  creds.Expiration,
-						"isExpired":   creds.Expiration.Before(time.Now()),
-					}
-
-					// 5. Try to extract cluster name and generate token
-					kubeconfigPath := os.Getenv("KUBECONFIG")
-					if kubeconfigPath == "" {
-						homeDir, _ := os.UserHomeDir()
-						kubeconfigPath = filepath.Join(homeDir, ".kube", "config")
-					}
-
-					config, loadErr := clientcmd.LoadFromFile(kubeconfigPath)
-					if loadErr != nil {
-						debug["clusterExtraction"] = map[string]interface{}{
-							"error": "Failed to load kubeconfig: " + loadErr.Error(),
-						}
-					} else {
-						ctx, exists := config.Contexts[contextName]
-						if !exists {
-							debug["clusterExtraction"] = map[string]interface{}{
-								"error": "Context not found in kubeconfig",
-							}
-						} else {
-							clusterRef := ctx.Cluster
-							clusterName := ""
-
-							// Try ARN extraction
-							if cn, err := eks.ExtractClusterNameFromARN(clusterRef); err == nil {
-								clusterName = cn
-							} else if strings.Contains(clusterRef, "/") {
-								parts := strings.Split(clusterRef, "/")
-								clusterName = parts[len(parts)-1]
-							} else {
-								clusterName = clusterRef
-							}
-
-							var serverURL string
-							if cluster, ok := config.Clusters[clusterRef]; ok {
-								serverURL = cluster.Server
-							}
-
-							debug["clusterExtraction"] = map[string]interface{}{
-								"clusterRef":  clusterRef,
-								"clusterName": clusterName,
-								"serverURL":   serverURL,
-							}
-
-							// 6. Try to generate EKS token
-							eksToken, eksExpiry, eksErr := eks.GenerateTokenForContext(
-								c.Request.Context(),
-								creds.AccessKeyId,
-								creds.SecretAccessKey,
-								creds.SessionToken,
-								clusterName,
-								mapping.Region,
-							)
-							if eksErr != nil {
-								debug["eksToken"] = map[string]interface{}{
-									"generated": false,
-									"error":     eksErr.Error(),
-								}
-							} else {
-								// Validate the token
-								validationErr := eks.ValidateToken(eksToken)
-								debug["eksToken"] = map[string]interface{}{
-									"generated":   true,
-									"expiresAt":   eksExpiry,
-									"tokenLength": len(eksToken),
-									"tokenPrefix": eksToken[:30] + "...",
-									"isValid":     validationErr == nil,
-									"validationError": func() string {
-										if validationErr != nil {
-											return validationErr.Error()
-										}
-										return ""
-									}(),
-								}
-
-								// Extract region from token for verification
-								tokenRegion, _ := eks.GetTokenRegion(eksToken)
-								debug["eksToken"].(map[string]interface{})["tokenRegion"] = tokenRegion
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// List all mappings for reference
-	allMappings, _ := storage.GetContextMappings()
-	mappingNames := make([]string, 0)
-	if allMappings != nil {
-		for _, m := range allMappings.Mappings {
-			mappingNames = append(mappingNames, m.ContextName)
-		}
-	}
-	debug["allMappedContexts"] = mappingNames
-
-	c.JSON(http.StatusOK, debug)
 }

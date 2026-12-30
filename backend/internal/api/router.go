@@ -1,22 +1,93 @@
 package api
 
 import (
-	"log"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/waiyan/bridge/internal/api/handlers"
 	"github.com/waiyan/bridge/internal/api/middleware"
 	"github.com/waiyan/bridge/internal/k8s"
+	"github.com/waiyan/bridge/internal/protection"
+	"github.com/waiyan/bridge/internal/streams"
 	"github.com/waiyan/bridge/internal/tunnel"
 )
 
+// DefaultBodyLimit is the request body limit of every API route that has no
+// entry in BodyLimits.
+const DefaultBodyLimit = 1 << 20
+
+// BodyLimits returns the request body limits of the routes that need more
+// than DefaultBodyLimit, keyed by route pattern, for middleware.BodyLimit.
+func BodyLimits() map[string]int64 {
+	return map[string]int64{
+		"/api/v1/yaml/:resourceType/:namespace/:name": handlers.MaxYAMLBodyBytes,
+		"/api/v1/system/save-file":                    handlers.MaxSaveFileBodyBytes,
+	}
+}
+
+// NoStoreRoutes returns the patterns of the routes whose responses contain
+// credentials or secret values (or, for YAML and Helm, may contain them). They
+// must not end up in a browser's disk cache.
+func NoStoreRoutes() []string {
+	return []string{
+		"/api/v1/secrets/:namespace/:name/reveal",
+		"/api/v1/yaml/:resourceType/:namespace/:name",
+		"/api/v1/bridge/access/:namespace/:name/kubeconfig",
+		"/api/v1/helm/releases/:namespace/:name",
+		"/api/v1/helm/releases/:namespace/:name/values",
+	}
+}
+
+// Options is everything the API routes depend on.
+type Options struct {
+	// K8sService is the shared, context-aware Kubernetes client. Required.
+	K8sService *k8s.Service
+
+	// Tunnels manages port forwards. One is created when nil.
+	Tunnels *tunnel.Manager
+
+	// Streams tracks the open log and exec WebSockets so they can be closed
+	// when the context is switched or the server shuts down. A private
+	// registry is used when nil.
+	Streams *streams.Registry
+
+	// Protection knows the protected contexts. The routes only report and
+	// change it; middleware.ProtectionGuard enforces it. One that uses
+	// Bridge's own directory is created when nil.
+	Protection *protection.Store
+
+	// CheckOrigin decides whether a WebSocket handshake's Origin is
+	// acceptable. When nil only same-origin handshakes are accepted.
+	CheckOrigin func(r *http.Request) bool
+
+	// System describes the running process (version, desktop shell).
+	System handlers.SystemOptions
+}
+
 // SetupRoutes configures all API routes
-func SetupRoutes(router *gin.Engine, k8sService *k8s.Service) {
+//
+// A route that can change the cluster needs nothing special to be refused in a
+// protected context, see ChangesCluster; one that cannot, and is not a GET,
+// has to be listed there.
+func SetupRoutes(router *gin.Engine, opts Options) {
+	k8sService := opts.K8sService
+
+	registry := opts.Streams
+	if registry == nil {
+		registry = streams.NewRegistry()
+	}
+	streamOptions := handlers.StreamOptions{Registry: registry, CheckOrigin: opts.CheckOrigin}
+
+	protections := opts.Protection
+	if protections == nil {
+		protections = protection.NewStore()
+	}
+
 	// Create handlers
 	podHandler := handlers.NewPodHandler(k8sService)
-	logsHandler := handlers.NewLogsHandler(k8sService)
+	logsHandler := handlers.NewLogsHandler(k8sService, streamOptions)
 	nodeHandler := handlers.NewNodeHandler(k8sService)
-	execHandler := handlers.NewExecHandler(k8sService)
+	execHandler := handlers.NewExecHandler(k8sService, streamOptions)
 	configHandler := handlers.NewConfigHandler(k8sService)
 	namespaceHandler := handlers.NewNamespaceHandler(k8sService)
 	workloadHandler := handlers.NewWorkloadHandler(k8sService)
@@ -26,19 +97,22 @@ func SetupRoutes(router *gin.Engine, k8sService *k8s.Service) {
 	clusterHandler := handlers.NewClusterHandler(k8sService)
 	helmHandler := handlers.NewHelmHandler(k8sService.GetManager())
 	accessHandler := handlers.NewAccessHandler(k8sService)
-	contextHandler := handlers.NewContextHandler(k8sService)
+	contextHandler := handlers.NewContextHandler(k8sService, protections)
 	topologyHandler := handlers.NewTopologyHandler(k8sService)
 	workloadActionsHandler := handlers.NewWorkloadActionsHandler(k8sService)
 	dashboardHandler := handlers.NewDashboardHandler(k8sService)
+	systemHandler := handlers.NewSystemHandler(opts.System)
 
-	// Create tunnel manager and handler (uses lazy client access)
-	tunnelManager := tunnel.NewManager(k8sService)
+	// Create tunnel manager and handler. A tunnel captures the cluster
+	// connection when it is created.
+	tunnelManager := opts.Tunnels
+	if tunnelManager == nil {
+		tunnelManager = tunnel.NewManager(k8sService)
+	}
 	tunnelHandler := handlers.NewTunnelHandler(tunnelManager)
 
-	yamlHandler, err := handlers.NewYAMLHandler(k8sService)
-	if err != nil {
-		log.Printf("Warning: Failed to create YAML handler: %v", err)
-	}
+	// Looks its client up per request, so it follows context switches.
+	yamlHandler := handlers.NewYAMLHandler(k8sService)
 
 	crdHandler := handlers.NewCRDHandler(k8sService)
 
@@ -48,12 +122,22 @@ func SetupRoutes(router *gin.Engine, k8sService *k8s.Service) {
 	// API v1 group with ETag middleware for caching
 	// The ETag middleware automatically skips WebSocket/streaming endpoints
 	v1 := router.Group("/api/v1")
-	v1.Use(middleware.ETag())
+	v1.Use(middleware.ETag(NoStoreRoutes()...))
 	{
+		// System endpoints (Bridge itself, and its desktop shell when there is one)
+		v1.GET("/system/info", systemHandler.GetInfo)
+		v1.POST("/system/open-external", systemHandler.OpenExternal)
+		v1.POST("/system/save-file", systemHandler.SaveFile)
+		v1.POST("/system/appearance", systemHandler.SetAppearance)
+
 		// Context endpoints (cluster switching)
 		v1.GET("/contexts", contextHandler.ListContexts)
 		v1.GET("/contexts/current", contextHandler.GetCurrentContext)
 		v1.POST("/contexts/switch", contextHandler.SwitchContext)
+		v1.POST("/contexts/reload", contextHandler.ReloadContext)
+		v1.POST("/contexts/unlock", contextHandler.UnlockContext)
+		v1.POST("/contexts/lock", contextHandler.LockContext)
+		v1.PUT("/contexts/protection", contextHandler.SetContextProtection)
 
 		// Namespace endpoints
 		v1.GET("/namespaces", namespaceHandler.ListNamespaces)
@@ -124,10 +208,8 @@ func SetupRoutes(router *gin.Engine, k8sService *k8s.Service) {
 		v1.GET("/secrets/:namespace/:name/reveal", configHandler.RevealSecret)
 
 		// YAML endpoints (generic resource editing)
-		if yamlHandler != nil {
-			v1.GET("/yaml/:resourceType/:namespace/:name", yamlHandler.GetYAML)
-			v1.PUT("/yaml/:resourceType/:namespace/:name", yamlHandler.ApplyYAML)
-		}
+		v1.GET("/yaml/:resourceType/:namespace/:name", yamlHandler.GetYAML)
+		v1.PUT("/yaml/:resourceType/:namespace/:name", yamlHandler.ApplyYAML)
 
 		// Legacy access endpoint (backward compatibility)
 		v1.POST("/access/generate", accessHandler.GenerateKubeconfig)
@@ -181,13 +263,6 @@ func SetupRoutes(router *gin.Engine, k8sService *k8s.Service) {
 		v1.POST("/aws/sso/bridge/context-mapping", awsSSOHandler.MapContext)
 		// Use wildcard (*) to capture context names containing slashes (e.g., ARNs)
 		v1.DELETE("/aws/sso/bridge/context-mapping/*contextName", awsSSOHandler.DeleteContextMapping)
-
-		// Native EKS token generation (bypasses aws-iam-authenticator)
-		v1.POST("/aws/sso/eks-token", awsSSOHandler.GenerateEKSToken)
-
-		// Debug endpoint for troubleshooting auth issues
-		// Use wildcard (*) to capture context names containing slashes (e.g., ARNs)
-		v1.GET("/aws/sso/debug/*contextName", awsSSOHandler.DebugContextAuth)
 	}
 
 	// Health check endpoint

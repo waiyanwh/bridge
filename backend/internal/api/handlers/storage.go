@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
@@ -87,21 +86,15 @@ func (h *StorageHandler) ListPVCs(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	pvcList, err := clientset.CoreV1().PersistentVolumeClaims(ns).List(context.Background(), metav1.ListOptions{})
+	pvcList, err := clientset.CoreV1().PersistentVolumeClaims(ns).List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -170,21 +163,15 @@ func (h *StorageHandler) ListPVCs(c *gin.Context) {
 
 // ListPVs handles GET /api/v1/pvs
 func (h *StorageHandler) ListPVs(c *gin.Context) {
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	pvList, err := clientset.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})
+	pvList, err := clientset.CoreV1().PersistentVolumes().List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -241,21 +228,15 @@ func (h *StorageHandler) ListPVs(c *gin.Context) {
 
 // ListStorageClasses handles GET /api/v1/storageclasses
 func (h *StorageHandler) ListStorageClasses(c *gin.Context) {
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	scList, err := clientset.StorageV1().StorageClasses().List(context.Background(), metav1.ListOptions{})
+	scList, err := clientset.StorageV1().StorageClasses().List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 

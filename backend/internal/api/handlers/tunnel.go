@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -53,12 +54,27 @@ func (h *TunnelHandler) CreateTunnel(c *gin.Context) {
 		LocalPort:    req.LocalPort,
 	}
 
-	tunnelInfo, err := h.manager.Create(tunnelReq)
+	tunnelInfo, err := h.manager.Create(c.Request.Context(), tunnelReq)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "TUNNEL_ERROR",
-			Message: err.Error(),
-		})
+		switch {
+		case errors.Is(err, tunnel.ErrInvalidRequest):
+			c.JSON(http.StatusBadRequest, ErrorResponse{
+				Error:   "INVALID_REQUEST",
+				Message: err.Error(),
+			})
+		case errors.Is(err, tunnel.ErrPortInUse):
+			c.JSON(http.StatusConflict, ErrorResponse{
+				Error:   "PORT_IN_USE",
+				Message: err.Error(),
+			})
+		case errors.Is(err, tunnel.ErrClosed):
+			c.JSON(http.StatusServiceUnavailable, ErrorResponse{
+				Error:   "TUNNEL_ERROR",
+				Message: "Bridge is shutting down.",
+			})
+		default:
+			respondK8sError(c, "TUNNEL_ERROR", err)
+		}
 		return
 	}
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+	"sort"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -38,25 +40,25 @@ type ContainerInfo struct {
 
 // PodDetail represents full pod details for the detail view
 type PodDetail struct {
-	Name                       string                      `json:"name"`
-	Namespace                  string                      `json:"namespace"`
-	Status                     string                      `json:"status"`
-	IP                         string                      `json:"ip"`
-	Node                       string                      `json:"node"`
-	CreatedAt                  string                      `json:"createdAt"`
-	Age                        string                      `json:"age"`
-	Labels                     map[string]string           `json:"labels"`
-	Annotations                map[string]string           `json:"annotations"`
-	Containers                 []ContainerInfo             `json:"containers"`
-	Restarts                   int32                       `json:"restarts"`
-	NodeSelector               map[string]string           `json:"nodeSelector,omitempty"`
-	Tolerations                []PodToleration             `json:"tolerations,omitempty"`
-	TopologySpreadConstraints  []TopologySpreadConstraint  `json:"topologySpreadConstraints,omitempty"`
-	Affinity                   *PodAffinity                `json:"affinity,omitempty"`
-	PriorityClassName          string                      `json:"priorityClassName,omitempty"`
-	Priority                   int32                       `json:"priority,omitempty"`
-	SchedulerName              string                      `json:"schedulerName,omitempty"`
-	QoSClass                   string                      `json:"qosClass,omitempty"`
+	Name                      string                     `json:"name"`
+	Namespace                 string                     `json:"namespace"`
+	Status                    string                     `json:"status"`
+	IP                        string                     `json:"ip"`
+	Node                      string                     `json:"node"`
+	CreatedAt                 string                     `json:"createdAt"`
+	Age                       string                     `json:"age"`
+	Labels                    map[string]string          `json:"labels"`
+	Annotations               map[string]string          `json:"annotations"`
+	Containers                []ContainerInfo            `json:"containers"`
+	Restarts                  int32                      `json:"restarts"`
+	NodeSelector              map[string]string          `json:"nodeSelector,omitempty"`
+	Tolerations               []PodToleration            `json:"tolerations,omitempty"`
+	TopologySpreadConstraints []TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	Affinity                  *PodAffinity               `json:"affinity,omitempty"`
+	PriorityClassName         string                     `json:"priorityClassName,omitempty"`
+	Priority                  int32                      `json:"priority,omitempty"`
+	SchedulerName             string                     `json:"schedulerName,omitempty"`
+	QoSClass                  string                     `json:"qosClass,omitempty"`
 }
 
 // PodToleration represents a toleration for pod scheduling
@@ -78,9 +80,9 @@ type TopologySpreadConstraint struct {
 
 // PodAffinity contains affinity scheduling rules
 type PodAffinity struct {
-	NodeAffinity         *NodeAffinityRules `json:"nodeAffinity,omitempty"`
-	PodAffinity          *AffinityRules     `json:"podAffinity,omitempty"`
-	PodAntiAffinity      *AffinityRules     `json:"podAntiAffinity,omitempty"`
+	NodeAffinity    *NodeAffinityRules `json:"nodeAffinity,omitempty"`
+	PodAffinity     *AffinityRules     `json:"podAffinity,omitempty"`
+	PodAntiAffinity *AffinityRules     `json:"podAntiAffinity,omitempty"`
 }
 
 // NodeAffinityRules contains node affinity rules
@@ -98,7 +100,7 @@ type AffinityRules struct {
 // AffinityTerm represents a node selector term
 type AffinityTerm struct {
 	MatchExpressions []LabelSelectorRequirement `json:"matchExpressions,omitempty"`
-	Weight           int32                       `json:"weight,omitempty"`
+	Weight           int32                      `json:"weight,omitempty"`
 }
 
 // PodAffinityTerm represents a pod selector term
@@ -134,37 +136,65 @@ type NodeCondition struct {
 
 // NodeInfo represents node information with resource metrics
 type NodeInfo struct {
-	Name               string            `json:"name"`
-	Status             string            `json:"status"`
-	Role               string            `json:"role"`
-	Version            string            `json:"version"`
-	Labels             map[string]string `json:"labels"`
-	Annotations        map[string]string `json:"annotations"`
-	Taints             []NodeTaint       `json:"taints"`
-	Conditions         []NodeCondition   `json:"conditions"`
-	CPUCapacity        int64             `json:"cpuCapacity"`        // in millicores
-	CPUAllocatable     int64             `json:"cpuAllocatable"`     // in millicores
-	CPUUsagePercent    int               `json:"cpuUsagePercent"`    // 0-100
-	MemoryCapacity     int64             `json:"memoryCapacity"`     // in bytes
-	MemoryAllocatable  int64             `json:"memoryAllocatable"`  // in bytes
-	MemoryUsagePercent int               `json:"memoryUsagePercent"` // 0-100
-	PodsCapacity       int64             `json:"podsCapacity"`
-	PodsAllocatable    int64             `json:"podsAllocatable"`
-	PodCount           int               `json:"podCount"`
-	Age                string            `json:"age"`
-	OSImage            string            `json:"osImage"`
-	KernelVersion      string            `json:"kernelVersion"`
-	ContainerRuntime   string            `json:"containerRuntime"`
-	Architecture       string            `json:"architecture"`
+	Name        string            `json:"name"`
+	Status      string            `json:"status"`
+	Role        string            `json:"role"`
+	Version     string            `json:"version"`
+	Labels      map[string]string `json:"labels"`
+	Annotations map[string]string `json:"annotations"`
+	Taints      []NodeTaint       `json:"taints"`
+	// Unschedulable is true for a cordoned node (spec.unschedulable).
+	Unschedulable     bool            `json:"unschedulable"`
+	Conditions        []NodeCondition `json:"conditions"`
+	CPUCapacity       int64           `json:"cpuCapacity"`       // in millicores
+	CPUAllocatable    int64           `json:"cpuAllocatable"`    // in millicores
+	MemoryCapacity    int64           `json:"memoryCapacity"`    // in bytes
+	MemoryAllocatable int64           `json:"memoryAllocatable"` // in bytes
+
+	// Measured by the metrics API; omitted when it has no figure for the node.
+	// The percentages are shares of the capacity.
+	CPUUsage           *int64 `json:"cpuUsage,omitempty"` // in millicores
+	CPUUsagePercent    *int   `json:"cpuUsagePercent,omitempty"`
+	MemoryUsage        *int64 `json:"memoryUsage,omitempty"` // in bytes
+	MemoryUsagePercent *int   `json:"memoryUsagePercent,omitempty"`
+
+	PodsCapacity    int64 `json:"podsCapacity"`
+	PodsAllocatable int64 `json:"podsAllocatable"`
+	// PodCount is the number of pods that occupy the node: every pod assigned
+	// to it that has not finished. Omitted when pods could not be listed.
+	PodCount         *int   `json:"podCount,omitempty"`
+	Age              string `json:"age"`
+	OSImage          string `json:"osImage"`
+	KernelVersion    string `json:"kernelVersion"`
+	ContainerRuntime string `json:"containerRuntime"`
+	Architecture     string `json:"architecture"`
+}
+
+// NodeList is the nodes of the cluster and which of their figures are known.
+type NodeList struct {
+	Nodes []NodeInfo
+	// PodCountsAvailable is false when pods could not be listed.
+	PodCountsAvailable bool
+	// MetricsAvailable is true when the metrics API reported at least one of
+	// the nodes.
+	MetricsAvailable bool
 }
 
 // ConfigMapInfo represents a ConfigMap (list view)
 type ConfigMapInfo struct {
 	Name      string            `json:"name"`
 	Namespace string            `json:"namespace"`
-	Keys      []string          `json:"keys"`
+	Keys      []string          `json:"keys"` // text keys; binary ones are in BinaryData
 	Data      map[string]string `json:"data,omitempty"`
-	Age       string            `json:"age"`
+	// BinaryData describes the binary values without their content.
+	BinaryData []BinaryKeyInfo `json:"binaryData,omitempty"`
+	Age        string          `json:"age"`
+}
+
+// BinaryKeyInfo is a key of a ConfigMap's binaryData and the size of its value.
+type BinaryKeyInfo struct {
+	Key  string `json:"key"`
+	Size int    `json:"size"` // bytes
 }
 
 // SecretInfo represents a Secret (list view - no data for security)
@@ -193,23 +223,37 @@ func NewServiceLegacy(clientset *kubernetes.Clientset, config *rest.Config) *Ser
 	// Create a minimal manager wrapper - not recommended for new code
 	return &Service{
 		manager: &ClientManager{
-			clientset:      clientset,
-			config:         config,
 			currentContext: "default",
+			now:            time.Now,
+			state: &clientState{
+				contextName: "default",
+				clientset:   clientset,
+				config:      config,
+			},
 		},
 	}
 }
 
 // GetClientset returns the underlying Kubernetes clientset
 // Returns an error if the client is not initialized and reconnection fails
-func (s *Service) GetClientset() (*kubernetes.Clientset, error) {
-	return s.manager.GetClientset()
+//
+// Pass the request's context to this and the other lookups: it carries the
+// Kubernetes context the request was made for (see WithExpectedContext).
+func (s *Service) GetClientset(ctx context.Context) (*kubernetes.Clientset, error) {
+	return s.manager.GetClientset(ctx)
 }
 
 // GetConfig returns the underlying REST config
 // Returns an error if the config is not initialized and reconnection fails
-func (s *Service) GetConfig() (*rest.Config, error) {
-	return s.manager.GetConfig()
+func (s *Service) GetConfig(ctx context.Context) (*rest.Config, error) {
+	return s.manager.GetConfig(ctx)
+}
+
+// ActiveClient returns the context name, clientset and REST config of one
+// committed connection. Use it instead of separate GetClientset and GetConfig
+// calls whenever both are needed, or when an operation outlives the request.
+func (s *Service) ActiveClient(ctx context.Context) (ActiveClient, error) {
+	return s.manager.ActiveClient(ctx)
 }
 
 // GetManager returns the underlying ClientManager
@@ -220,7 +264,7 @@ func (s *Service) GetManager() *ClientManager {
 // ListPods lists all pods in the specified namespace
 // If namespace is empty, lists pods across all namespaces
 func (s *Service) ListPods(ctx context.Context, namespace string) ([]PodInfo, error) {
-	clientset, err := s.GetClientset()
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
@@ -243,7 +287,7 @@ func (s *Service) ListPods(ctx context.Context, namespace string) ([]PodInfo, er
 
 // GetPod retrieves a single pod by name and namespace
 func (s *Service) GetPod(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
-	clientset, err := s.GetClientset()
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
@@ -318,7 +362,7 @@ func (s *Service) GetPodDetail(ctx context.Context, namespace, name string) (*Po
 
 // GetPodLogs returns a stream of logs for a pod
 func (s *Service) GetPodLogs(ctx context.Context, namespace, name string, opts *corev1.PodLogOptions) (io.ReadCloser, error) {
-	clientset, err := s.GetClientset()
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
@@ -331,42 +375,101 @@ func (s *Service) GetPodLogs(ctx context.Context, namespace, name string, opts *
 	return stream, nil
 }
 
-// ListNodes lists all nodes with resource metrics
-func (s *Service) ListNodes(ctx context.Context) ([]NodeInfo, error) {
-	clientset, err := s.GetClientset()
+// ListNodes lists all nodes, with their pod counts and measured usage as far as
+// the user may read them.
+func (s *Service) ListNodes(ctx context.Context) (*NodeList, error) {
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
+	return listNodes(ctx, clientset, nodeUsageFrom(clientset))
+}
 
-	nodes, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
+func listNodes(ctx context.Context, clientset kubernetes.Interface, readUsage nodeUsageReader) (*NodeList, error) {
+	// Cancelled when the nodes cannot be listed: the rest is then of no use.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var nodes *corev1.NodeList
+	var pods *corev1.PodList
+	var usage NodeUsage
+	errs := runLookups(ctx,
+		lookup{"nodes", func(ctx context.Context) (err error) {
+			if nodes, err = clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err != nil {
+				cancel()
+			}
+			return err
+		}},
+		lookup{"pods", func(ctx context.Context) (err error) {
+			pods, err = clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+				FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+			})
+			return err
+		}},
+		lookup{"metrics", func(ctx context.Context) (err error) {
+			usage, err = readUsage(ctx)
+			return err
+		}},
+	)
+	if err := errs[0]; err != nil {
 		return nil, fmt.Errorf("failed to list nodes: %w", err)
 	}
 
-	// Get pod counts per node
-	pods, err := clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list pods: %w", err)
-	}
+	result := &NodeList{Nodes: make([]NodeInfo, 0, len(nodes.Items)), PodCountsAvailable: errs[1] == nil}
 
-	// Count pods per node
 	podCountByNode := make(map[string]int)
-	for _, pod := range pods.Items {
-		if pod.Spec.NodeName != "" {
-			podCountByNode[pod.Spec.NodeName]++
+	if result.PodCountsAvailable {
+		for _, pod := range pods.Items {
+			if pod.Spec.NodeName != "" && !isPodFinished(&pod) {
+				podCountByNode[pod.Spec.NodeName]++
+			}
 		}
 	}
 
-	result := make([]NodeInfo, 0, len(nodes.Items))
 	for _, node := range nodes.Items {
-		result = append(result, nodeToNodeInfo(&node, podCountByNode[node.Name]))
+		info := nodeToNodeInfo(&node)
+		if result.PodCountsAvailable {
+			count := podCountByNode[node.Name]
+			info.PodCount = &count
+		}
+		if measured, ok := usage[node.Name]; ok {
+			result.MetricsAvailable = true
+			info.setUsage(measured)
+		}
+		result.Nodes = append(result.Nodes, info)
 	}
 
 	return result, nil
 }
 
-// nodeToNodeInfo converts a Kubernetes Node to our NodeInfo struct
-func nodeToNodeInfo(node *corev1.Node, podCount int) NodeInfo {
+// isPodFinished reports whether the pod is in a terminal phase. Such a pod
+// still exists and names its node, but holds none of its resources.
+func isPodFinished(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
+// setUsage fills in the measured usage. A resource the metrics leave out stays unset.
+func (n *NodeInfo) setUsage(usage corev1.ResourceList) {
+	percentOf := func(used, capacity int64) *int {
+		if capacity <= 0 {
+			return nil
+		}
+		percent := int(math.Round(float64(used) * 100 / float64(capacity)))
+		return &percent
+	}
+	if cpu, ok := usage[corev1.ResourceCPU]; ok {
+		used := cpu.MilliValue()
+		n.CPUUsage, n.CPUUsagePercent = &used, percentOf(used, n.CPUCapacity)
+	}
+	if memory, ok := usage[corev1.ResourceMemory]; ok {
+		used := memory.Value()
+		n.MemoryUsage, n.MemoryUsagePercent = &used, percentOf(used, n.MemoryCapacity)
+	}
+}
+
+// nodeToNodeInfo converts a Kubernetes Node to our NodeInfo struct. Pod count
+// and usage are not part of the Node and are left unset.
+func nodeToNodeInfo(node *corev1.Node) NodeInfo {
 	// Get node status
 	status := "Unknown"
 	for _, condition := range node.Status.Conditions {
@@ -388,7 +491,7 @@ func nodeToNodeInfo(node *corev1.Node, podCount int) NodeInfo {
 		role = "master"
 	}
 
-	// Get resource metrics
+	// Get resource capacity
 	cpuCapacity := node.Status.Capacity.Cpu().MilliValue()
 	cpuAllocatable := node.Status.Allocatable.Cpu().MilliValue()
 	memoryCapacity := node.Status.Capacity.Memory().Value()
@@ -397,36 +500,6 @@ func nodeToNodeInfo(node *corev1.Node, podCount int) NodeInfo {
 	// Get pods capacity
 	podsCapacity := node.Status.Capacity.Pods().Value()
 	podsAllocatable := node.Status.Allocatable.Pods().Value()
-
-	// Calculate usage as: (capacity - allocatable) / capacity * 100
-	// This gives us how much is reserved/used by the system
-	// In a real scenario with metrics-server, we'd get actual usage
-	cpuUsed := cpuCapacity - cpuAllocatable
-	memoryUsed := memoryCapacity - memoryAllocatable
-
-	var cpuUsagePercent, memoryUsagePercent int
-	if cpuCapacity > 0 {
-		// For a better approximation, we'll use a base system usage + allocated calculation
-		// This is a fallback when metrics-server is not available
-		cpuUsagePercent = int((cpuUsed * 100) / cpuCapacity)
-		// Add some simulated usage (in real scenario, this would come from metrics-server)
-		if cpuUsagePercent < 5 {
-			cpuUsagePercent = 5 + (podCount * 2) // Base usage + pod-based estimate
-			if cpuUsagePercent > 95 {
-				cpuUsagePercent = 95
-			}
-		}
-	}
-	if memoryCapacity > 0 {
-		memoryUsagePercent = int((memoryUsed * 100) / memoryCapacity)
-		// Add some simulated usage
-		if memoryUsagePercent < 10 {
-			memoryUsagePercent = 10 + (podCount * 3) // Base usage + pod-based estimate
-			if memoryUsagePercent > 95 {
-				memoryUsagePercent = 95
-			}
-		}
-	}
 
 	// Build taints list
 	taints := make([]NodeTaint, 0, len(node.Spec.Taints))
@@ -462,58 +535,78 @@ func nodeToNodeInfo(node *corev1.Node, podCount int) NodeInfo {
 	}
 
 	return NodeInfo{
-		Name:               node.Name,
-		Status:             status,
-		Role:               role,
-		Version:            node.Status.NodeInfo.KubeletVersion,
-		Labels:             labels,
-		Annotations:        annotations,
-		Taints:             taints,
-		Conditions:         conditions,
-		CPUCapacity:        cpuCapacity,
-		CPUAllocatable:     cpuAllocatable,
-		CPUUsagePercent:    cpuUsagePercent,
-		MemoryCapacity:     memoryCapacity,
-		MemoryAllocatable:  memoryAllocatable,
-		MemoryUsagePercent: memoryUsagePercent,
-		PodsCapacity:       podsCapacity,
-		PodsAllocatable:    podsAllocatable,
-		PodCount:           podCount,
-		Age:                formatAge(node.CreationTimestamp.Time),
-		OSImage:            node.Status.NodeInfo.OSImage,
-		KernelVersion:      node.Status.NodeInfo.KernelVersion,
-		ContainerRuntime:   node.Status.NodeInfo.ContainerRuntimeVersion,
-		Architecture:       node.Status.NodeInfo.Architecture,
+		Name:              node.Name,
+		Status:            status,
+		Role:              role,
+		Version:           node.Status.NodeInfo.KubeletVersion,
+		Labels:            labels,
+		Annotations:       annotations,
+		Taints:            taints,
+		Unschedulable:     node.Spec.Unschedulable,
+		Conditions:        conditions,
+		CPUCapacity:       cpuCapacity,
+		CPUAllocatable:    cpuAllocatable,
+		MemoryCapacity:    memoryCapacity,
+		MemoryAllocatable: memoryAllocatable,
+		PodsCapacity:      podsCapacity,
+		PodsAllocatable:   podsAllocatable,
+		Age:               formatAge(node.CreationTimestamp.Time),
+		OSImage:           node.Status.NodeInfo.OSImage,
+		KernelVersion:     node.Status.NodeInfo.KernelVersion,
+		ContainerRuntime:  node.Status.NodeInfo.ContainerRuntimeVersion,
+		Architecture:      node.Status.NodeInfo.Architecture,
 	}
 }
 
-// ListConfigMaps lists all ConfigMaps in a namespace
-func (s *Service) ListConfigMaps(ctx context.Context, namespace string) ([]ConfigMapInfo, error) {
-	if namespace == "" {
-		namespace = "default"
+// sortedKeys returns the keys of a map in order, so that the same object is
+// always described by the same response.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
 	}
+	sort.Strings(keys)
+	return keys
+}
 
-	clientset, err := s.GetClientset()
+// binaryKeys describes a ConfigMap's binaryData without its content.
+func binaryKeys(data map[string][]byte) []BinaryKeyInfo {
+	result := make([]BinaryKeyInfo, 0, len(data))
+	for _, key := range sortedKeys(data) {
+		result = append(result, BinaryKeyInfo{Key: key, Size: len(data[key])})
+	}
+	return result
+}
+
+// describeNamespace names a namespace for an error message.
+func describeNamespace(namespace string) string {
+	if namespace == "" {
+		return "all namespaces"
+	}
+	return "namespace " + namespace
+}
+
+// ListConfigMaps lists the ConfigMaps of a namespace, or of all namespaces
+// when namespace is empty. The values are left out.
+func (s *Service) ListConfigMaps(ctx context.Context, namespace string) ([]ConfigMapInfo, error) {
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
 
 	configMaps, err := clientset.CoreV1().ConfigMaps(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list configmaps in namespace %s: %w", namespace, err)
+		return nil, fmt.Errorf("failed to list configmaps in %s: %w", describeNamespace(namespace), err)
 	}
 
 	result := make([]ConfigMapInfo, 0, len(configMaps.Items))
 	for _, cm := range configMaps.Items {
-		keys := make([]string, 0, len(cm.Data))
-		for key := range cm.Data {
-			keys = append(keys, key)
-		}
 		result = append(result, ConfigMapInfo{
-			Name:      cm.Name,
-			Namespace: cm.Namespace,
-			Keys:      keys,
-			Age:       formatAge(cm.CreationTimestamp.Time),
+			Name:       cm.Name,
+			Namespace:  cm.Namespace,
+			Keys:       sortedKeys(cm.Data),
+			BinaryData: binaryKeys(cm.BinaryData),
+			Age:        formatAge(cm.CreationTimestamp.Time),
 		})
 	}
 
@@ -522,7 +615,7 @@ func (s *Service) ListConfigMaps(ctx context.Context, namespace string) ([]Confi
 
 // GetConfigMap retrieves a ConfigMap with its data
 func (s *Service) GetConfigMap(ctx context.Context, namespace, name string) (*ConfigMapInfo, error) {
-	clientset, err := s.GetClientset()
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
@@ -532,47 +625,36 @@ func (s *Service) GetConfigMap(ctx context.Context, namespace, name string) (*Co
 		return nil, fmt.Errorf("failed to get configmap %s/%s: %w", namespace, name, err)
 	}
 
-	keys := make([]string, 0, len(cm.Data))
-	for key := range cm.Data {
-		keys = append(keys, key)
-	}
-
 	return &ConfigMapInfo{
-		Name:      cm.Name,
-		Namespace: cm.Namespace,
-		Keys:      keys,
-		Data:      cm.Data,
-		Age:       formatAge(cm.CreationTimestamp.Time),
+		Name:       cm.Name,
+		Namespace:  cm.Namespace,
+		Keys:       sortedKeys(cm.Data),
+		Data:       cm.Data,
+		BinaryData: binaryKeys(cm.BinaryData),
+		Age:        formatAge(cm.CreationTimestamp.Time),
 	}, nil
 }
 
-// ListSecrets lists all Secrets in a namespace (metadata only, no data for security)
+// ListSecrets lists the Secrets of a namespace, or of all namespaces when
+// namespace is empty (metadata only, no data for security).
 func (s *Service) ListSecrets(ctx context.Context, namespace string) ([]SecretInfo, error) {
-	if namespace == "" {
-		namespace = "default"
-	}
-
-	clientset, err := s.GetClientset()
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
 
 	secrets, err := clientset.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list secrets in namespace %s: %w", namespace, err)
+		return nil, fmt.Errorf("failed to list secrets in %s: %w", describeNamespace(namespace), err)
 	}
 
 	result := make([]SecretInfo, 0, len(secrets.Items))
 	for _, secret := range secrets.Items {
-		keys := make([]string, 0, len(secret.Data))
-		for key := range secret.Data {
-			keys = append(keys, key)
-		}
 		result = append(result, SecretInfo{
 			Name:      secret.Name,
 			Namespace: secret.Namespace,
 			Type:      string(secret.Type),
-			Keys:      keys,
+			Keys:      sortedKeys(secret.Data),
 			Age:       formatAge(secret.CreationTimestamp.Time),
 		})
 	}
@@ -582,7 +664,7 @@ func (s *Service) ListSecrets(ctx context.Context, namespace string) ([]SecretIn
 
 // GetSecret retrieves a Secret (raw bytes - caller should decode)
 func (s *Service) GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
-	clientset, err := s.GetClientset()
+	clientset, err := s.GetClientset(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("client not ready: %w", err)
 	}
@@ -752,7 +834,7 @@ func convertAffinity(affinity *corev1.Affinity) *PodAffinity {
 	// Convert Node Affinity
 	if affinity.NodeAffinity != nil {
 		result.NodeAffinity = &NodeAffinityRules{}
-		
+
 		// Required terms
 		if affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
 			for _, term := range affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
@@ -767,7 +849,7 @@ func convertAffinity(affinity *corev1.Affinity) *PodAffinity {
 				result.NodeAffinity.Required = append(result.NodeAffinity.Required, at)
 			}
 		}
-		
+
 		// Preferred terms
 		for _, term := range affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
 			at := AffinityTerm{Weight: term.Weight}

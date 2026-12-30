@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
@@ -83,21 +82,15 @@ func (h *RBACHandler) ListServiceAccounts(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	saList, err := clientset.CoreV1().ServiceAccounts(ns).List(context.Background(), metav1.ListOptions{})
+	saList, err := clientset.CoreV1().ServiceAccounts(ns).List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -134,21 +127,15 @@ func (h *RBACHandler) ListRoles(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	roleList, err := clientset.RbacV1().Roles(ns).List(context.Background(), metav1.ListOptions{})
+	roleList, err := clientset.RbacV1().Roles(ns).List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -185,21 +172,15 @@ func (h *RBACHandler) ListRoles(c *gin.Context) {
 
 // ListClusterRoles handles GET /api/v1/clusterroles
 func (h *RBACHandler) ListClusterRoles(c *gin.Context) {
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	crList, err := clientset.RbacV1().ClusterRoles().List(context.Background(), metav1.ListOptions{})
+	crList, err := clientset.RbacV1().ClusterRoles().List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -270,21 +251,15 @@ func (h *RBACHandler) ListRoleBindings(c *gin.Context) {
 		ns = namespace
 	}
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	rbList, err := clientset.RbacV1().RoleBindings(ns).List(context.Background(), metav1.ListOptions{})
+	rbList, err := clientset.RbacV1().RoleBindings(ns).List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -319,21 +294,15 @@ func (h *RBACHandler) ListRoleBindings(c *gin.Context) {
 
 // ListClusterRoleBindings handles GET /api/v1/clusterrolebindings
 func (h *RBACHandler) ListClusterRoleBindings(c *gin.Context) {
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	crbList, err := clientset.RbacV1().ClusterRoleBindings().List(context.Background(), metav1.ListOptions{})
+	crbList, err := clientset.RbacV1().ClusterRoleBindings().List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 

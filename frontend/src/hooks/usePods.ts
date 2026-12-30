@@ -1,28 +1,20 @@
-import { useQuery } from '@tanstack/react-query'
-import { fetchPods, fetchPodDetail, fetchNamespaces, type NamespacesResponse } from '@/api'
+import { fetchPodDetail, fetchPods } from '@/api'
 import type { PodDetail, PodsResponse } from '@/types'
+import { useClusterQuery } from './useClusterQuery'
 
-export function usePods(namespace: string = 'default') {
-    return useQuery<PodsResponse, Error>({
+/** `namespace` of `''` lists pods in every namespace. */
+export function usePods(namespace: string, options: { enabled?: boolean } = {}) {
+    return useClusterQuery<PodsResponse>({
         queryKey: ['pods', namespace],
-        queryFn: () => fetchPods(namespace),
+        queryFn: (signal) => fetchPods(namespace, signal),
+        enabled: options.enabled,
     })
 }
 
 export function usePodDetail(namespace: string, name: string, enabled: boolean = true) {
-    return useQuery<PodDetail, Error>({
-        queryKey: ['podDetail', namespace, name],
-        queryFn: () => fetchPodDetail(namespace, name),
-        enabled: enabled && !!namespace && !!name,
-        staleTime: 30000,
-    })
-}
-
-export function useNamespaces() {
-    return useQuery<NamespacesResponse, Error>({
-        queryKey: ['namespaces'],
-        queryFn: fetchNamespaces,
-        staleTime: 60000, // 1 minute
-        refetchOnMount: false,
+    return useClusterQuery<PodDetail>({
+        queryKey: ['pods', 'detail', namespace, name],
+        queryFn: (signal) => fetchPodDetail(namespace, name, signal),
+        enabled: enabled && Boolean(namespace) && Boolean(name),
     })
 }

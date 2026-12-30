@@ -53,10 +53,7 @@ func (h *PodHandler) ListPods(c *gin.Context) {
 	}
 
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -76,13 +73,9 @@ func (h *PodHandler) GetPod(c *gin.Context) {
 	// Get pod details
 	podDetail, err := h.k8sService.GetPodDetail(c.Request.Context(), namespace, name)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
 	c.JSON(http.StatusOK, podDetail)
 }
-

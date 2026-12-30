@@ -134,16 +134,24 @@ export interface NodeInfo {
     labels: Record<string, string>
     annotations: Record<string, string>
     taints: NodeTaint[]
+    /** The node is cordoned (`spec.unschedulable`). */
+    unschedulable: boolean
     conditions: NodeCondition[]
+    /** Millicores. */
     cpuCapacity: number
     cpuAllocatable: number
-    cpuUsagePercent: number
+    /** Bytes. */
     memoryCapacity: number
     memoryAllocatable: number
-    memoryUsagePercent: number
+    /** Measured by the metrics API; absent when it has no figure for this node. Millicores and bytes, and their share of the capacity. */
+    cpuUsage?: number
+    cpuUsagePercent?: number
+    memoryUsage?: number
+    memoryUsagePercent?: number
     podsCapacity: number
     podsAllocatable: number
-    podCount: number
+    /** Pods assigned to the node that have not finished; absent when pods could not be listed. */
+    podCount?: number
     age: string
     osImage: string
     kernelVersion: string
@@ -155,9 +163,19 @@ export interface NodeInfo {
 export interface ConfigMapInfo {
     name: string
     namespace: string
+    /** Keys with text values. */
     keys: string[]
     data?: Record<string, string>
+    /** Keys with binary values; left out when there are none. */
+    binaryData?: BinaryKeyInfo[]
     age: string
+}
+
+/** A binary value of a ConfigMap, without its content. */
+export interface BinaryKeyInfo {
+    key: string
+    /** Bytes. */
+    size: number
 }
 
 // Secret metadata (no data for security)
@@ -173,11 +191,20 @@ export interface SecretInfo {
 export interface SecretReveal {
     name: string
     namespace: string
+    /** Text as it is; the values listed in `binary` in the encoding given there. */
     data: Record<string, string>
+    /** The values that are not text, by key; left out when there are none. */
+    binary?: Record<string, BinarySecretValue>
 }
 
-// Error response from API
-export interface ApiError {
+export interface BinarySecretValue {
+    encoding: 'base64'
+    /** Bytes, before encoding. */
+    size: number
+}
+
+// Error envelope returned by the API. The thrown error type is `ApiError` in `@/api`.
+export interface ApiErrorBody {
     error: string
     message: string
 }

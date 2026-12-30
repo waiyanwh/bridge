@@ -29,6 +29,11 @@ func TestEncodeDecodeToken(t *testing.T) {
 }
 
 func TestValidateToken(t *testing.T) {
+	// The query string of a presigned GetCallerIdentity URL as EKS expects
+	// it: the cluster ID header has to be part of the signature. The values
+	// are placeholders; nothing here is signed with real credentials.
+	const signedQuery = "?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host%3Bx-k8s-aws-id"
+
 	tests := []struct {
 		name    string
 		token   string
@@ -51,8 +56,36 @@ func TestValidateToken(t *testing.T) {
 		},
 		{
 			name:    "valid token format",
-			token:   encodeToken("https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"),
+			token:   encodeToken("https://sts.us-east-1.amazonaws.com/" + signedQuery),
 			wantErr: false,
+		},
+		{
+			// ValidateToken requires X-Amz-SignedHeaders. The fixture of
+			// "valid token format" used to be this URL, which is why that
+			// case failed: the fixture was incomplete, not the validator.
+			name:    "missing signed headers",
+			token:   encodeToken("https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"),
+			wantErr: true,
+		},
+		{
+			name:    "cluster id header not signed",
+			token:   encodeToken("https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-SignedHeaders=host"),
+			wantErr: true,
+		},
+		{
+			name:    "global sts endpoint",
+			token:   encodeToken("https://sts.amazonaws.com/" + signedQuery),
+			wantErr: true,
+		},
+		{
+			name:    "not an sts endpoint",
+			token:   encodeToken("https://example.invalid/" + signedQuery),
+			wantErr: true,
+		},
+		{
+			name:    "wrong action",
+			token:   encodeToken("https://sts.us-east-1.amazonaws.com/?Action=AssumeRole&Version=2011-06-15&X-Amz-SignedHeaders=host%3Bx-k8s-aws-id"),
+			wantErr: true,
 		},
 	}
 
@@ -124,4 +157,3 @@ func TestGetStsEndpoint(t *testing.T) {
 		})
 	}
 }
-

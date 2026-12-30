@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -8,6 +10,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/waiyan/bridge/internal/k8s"
 	"helm.sh/helm/v3/pkg/action"
+	"helm.sh/helm/v3/pkg/chartutil"
+	"helm.sh/helm/v3/pkg/release"
+	"helm.sh/helm/v3/pkg/storage/driver"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -20,22 +25,20 @@ import (
 // BridgeRESTClientGetter implements genericclioptions.RESTClientGetter
 // This adapter allows Helm to use Bridge's authenticated config with SSO tokens
 type BridgeRESTClientGetter struct {
-	clientManager *k8s.ClientManager
-	namespace     string
+	// config is one connection, taken when the request started. Helm asks for
+	// it several times; looking it up anew each time could mix two clusters.
+	config    *rest.Config
+	namespace string
 }
 
-// ToRESTConfig returns the authenticated REST config from Bridge's ClientManager
+// ToRESTConfig returns the authenticated REST config taken from Bridge's ClientManager
 // ⚡️ MAGIC: This returns the config with the injected SSO Bearer Token
 func (b *BridgeRESTClientGetter) ToRESTConfig() (*rest.Config, error) {
-	config, err := b.clientManager.GetConfig()
-	if err != nil {
-		return nil, err
-	}
-	if config == nil {
+	if b.config == nil {
 		return nil, fmt.Errorf("no REST config available from ClientManager")
 	}
 	// Return a copy to avoid mutations
-	return rest.CopyConfig(config), nil
+	return rest.CopyConfig(b.config), nil
 }
 
 // ToDiscoveryClient returns a discovery client for the cluster
@@ -128,11 +131,16 @@ type ReleaseHistoryResponse struct {
 	History   []HelmRevisionInfo `json:"history"`
 }
 
-func (h *HelmHandler) getActionConfig(namespace string) (*action.Configuration, error) {
+func (h *HelmHandler) getActionConfig(ctx context.Context, namespace string) (*action.Configuration, error) {
+	config, err := h.clientManager.GetConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	// ⚡️ Use Bridge's authenticated config instead of reading from ~/.kube/config
 	getter := &BridgeRESTClientGetter{
-		clientManager: h.clientManager,
-		namespace:     namespace,
+		config:    config,
+		namespace: namespace,
 	}
 
 	actionConfig := new(action.Configuration)
@@ -148,17 +156,38 @@ func (h *HelmHandler) getActionConfig(namespace string) (*action.Configuration, 
 	return actionConfig, nil
 }
 
+// releaseStatus returns the status and last-deployed time of a release.
+// Info is a pointer: a release record that lacks it must not crash the
+// request.
+func releaseStatus(r *release.Release) (status, updated string) {
+	if r == nil || r.Info == nil {
+		return release.StatusUnknown.String(), ""
+	}
+	return r.Info.Status.String(), r.Info.LastDeployed.Format("2006-01-02 15:04:05")
+}
+
+// respondHelmLookupError reports why a release could not be loaded. Only a
+// release that does not exist is a 404; a cluster that refuses or cannot be
+// reached is reported as such instead of as "not found".
+func respondHelmLookupError(c *gin.Context, name string, err error) {
+	if errors.Is(err, driver.ErrReleaseNotFound) || chartutil.ValidateReleaseName(name) != nil {
+		c.JSON(http.StatusNotFound, ErrorResponse{
+			Error:   "NOT_FOUND",
+			Message: err.Error(),
+		})
+		return
+	}
+	respondK8sError(c, "HELM_ERROR", err)
+}
+
 // ListReleases handles GET /api/v1/helm/releases
 func (h *HelmHandler) ListReleases(c *gin.Context) {
 	namespace := c.DefaultQuery("namespace", "")
 
 	// Empty namespace means all namespaces
-	actionConfig, err := h.getActionConfig(namespace)
+	actionConfig, err := h.getActionConfig(c.Request.Context(), namespace)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "HELM_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "HELM_ERROR", err)
 		return
 	}
 
@@ -168,10 +197,7 @@ func (h *HelmHandler) ListReleases(c *gin.Context) {
 
 	releases, err := listAction.Run()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "HELM_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "HELM_ERROR", err)
 		return
 	}
 
@@ -187,15 +213,16 @@ func (h *HelmHandler) ListReleases(c *gin.Context) {
 			appVersion = r.Chart.Metadata.AppVersion
 		}
 
+		status, updated := releaseStatus(r)
 		result = append(result, HelmReleaseInfo{
 			Name:         r.Name,
 			Namespace:    r.Namespace,
 			Revision:     r.Version,
-			Status:       r.Info.Status.String(),
+			Status:       status,
 			Chart:        chartName,
 			ChartVersion: chartVersion,
 			AppVersion:   appVersion,
-			Updated:      r.Info.LastDeployed.Format("2006-01-02 15:04:05"),
+			Updated:      updated,
 		})
 	}
 
@@ -210,22 +237,16 @@ func (h *HelmHandler) GetRelease(c *gin.Context) {
 	namespace := c.Param("namespace")
 	name := c.Param("name")
 
-	actionConfig, err := h.getActionConfig(namespace)
+	actionConfig, err := h.getActionConfig(c.Request.Context(), namespace)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "HELM_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "HELM_ERROR", err)
 		return
 	}
 
 	getAction := action.NewGet(actionConfig)
-	release, err := getAction.Run(name)
+	rel, err := getAction.Run(name)
 	if err != nil {
-		c.JSON(http.StatusNotFound, ErrorResponse{
-			Error:   "NOT_FOUND",
-			Message: err.Error(),
-		})
+		respondHelmLookupError(c, name, err)
 		return
 	}
 
@@ -233,31 +254,32 @@ func (h *HelmHandler) GetRelease(c *gin.Context) {
 	appVersion := ""
 	chartName := ""
 
-	if release.Chart != nil && release.Chart.Metadata != nil {
-		chartName = release.Chart.Metadata.Name
-		chartVersion = release.Chart.Metadata.Version
-		appVersion = release.Chart.Metadata.AppVersion
+	if rel.Chart != nil && rel.Chart.Metadata != nil {
+		chartName = rel.Chart.Metadata.Name
+		chartVersion = rel.Chart.Metadata.Version
+		appVersion = rel.Chart.Metadata.AppVersion
 	}
 
 	notes := ""
-	if release.Info != nil {
-		notes = release.Info.Notes
+	if rel.Info != nil {
+		notes = rel.Info.Notes
 	}
 
+	status, updated := releaseStatus(rel)
 	c.JSON(http.StatusOK, HelmReleaseDetail{
 		HelmReleaseInfo: HelmReleaseInfo{
-			Name:         release.Name,
-			Namespace:    release.Namespace,
-			Revision:     release.Version,
-			Status:       release.Info.Status.String(),
+			Name:         rel.Name,
+			Namespace:    rel.Namespace,
+			Revision:     rel.Version,
+			Status:       status,
 			Chart:        chartName,
 			ChartVersion: chartVersion,
 			AppVersion:   appVersion,
-			Updated:      release.Info.LastDeployed.Format("2006-01-02 15:04:05"),
+			Updated:      updated,
 			Notes:        notes,
 		},
-		Values:   release.Config,
-		Manifest: release.Manifest,
+		Values:   rel.Config,
+		Manifest: rel.Manifest,
 	})
 }
 
@@ -266,12 +288,9 @@ func (h *HelmHandler) GetReleaseValues(c *gin.Context) {
 	namespace := c.Param("namespace")
 	name := c.Param("name")
 
-	actionConfig, err := h.getActionConfig(namespace)
+	actionConfig, err := h.getActionConfig(c.Request.Context(), namespace)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "HELM_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "HELM_ERROR", err)
 		return
 	}
 
@@ -280,10 +299,7 @@ func (h *HelmHandler) GetReleaseValues(c *gin.Context) {
 
 	values, err := getAction.Run(name)
 	if err != nil {
-		c.JSON(http.StatusNotFound, ErrorResponse{
-			Error:   "NOT_FOUND",
-			Message: err.Error(),
-		})
+		respondHelmLookupError(c, name, err)
 		return
 	}
 
@@ -315,12 +331,9 @@ func (h *HelmHandler) GetReleaseHistory(c *gin.Context) {
 		max = 10
 	}
 
-	actionConfig, err := h.getActionConfig(namespace)
+	actionConfig, err := h.getActionConfig(c.Request.Context(), namespace)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "HELM_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "HELM_ERROR", err)
 		return
 	}
 
@@ -329,10 +342,7 @@ func (h *HelmHandler) GetReleaseHistory(c *gin.Context) {
 
 	releases, err := historyAction.Run(name)
 	if err != nil {
-		c.JSON(http.StatusNotFound, ErrorResponse{
-			Error:   "NOT_FOUND",
-			Message: err.Error(),
-		})
+		respondHelmLookupError(c, name, err)
 		return
 	}
 
@@ -351,10 +361,11 @@ func (h *HelmHandler) GetReleaseHistory(c *gin.Context) {
 			description = r.Info.Description
 		}
 
+		status, updated := releaseStatus(r)
 		history = append(history, HelmRevisionInfo{
 			Revision:    r.Version,
-			Updated:     r.Info.LastDeployed.Format("2006-01-02 15:04:05"),
-			Status:      r.Info.Status.String(),
+			Updated:     updated,
+			Status:      status,
 			Chart:       chartName,
 			AppVersion:  appVersion,
 			Description: description,

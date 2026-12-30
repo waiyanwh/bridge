@@ -1,6 +1,16 @@
-const API_BASE = '/api/v1'
+import { isApiError, request, seg } from './client'
+import type { ConnectionResult } from './cluster'
 
-// AWS Profile Types
+/*
+ * AWS endpoints are not tied to the active Kubernetes context, so every call here
+ * skips the context guard. The backend reports an expired or missing SSO login with
+ * the error code `SSO_LOGIN_REQUIRED`; read it from `ApiError.code`.
+ */
+
+export const SSO_LOGIN_REQUIRED = 'SSO_LOGIN_REQUIRED'
+
+// ---- Legacy profile mode (reads ~/.aws/config) ----
+
 export interface AWSProfilesResponse {
     profiles: string[]
     count: number
@@ -40,66 +50,25 @@ export interface SSOLoginResponse {
     profile: string
 }
 
-// Fetch available AWS profiles from ~/.aws/config
-export async function fetchAWSProfiles(): Promise<AWSProfilesResponse> {
-    const response = await fetch(`${API_BASE}/aws/profiles`)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch AWS profiles')
-    }
-
-    return response.json()
+export function fetchAWSProfiles(signal?: AbortSignal): Promise<AWSProfilesResponse> {
+    return request('/aws/profiles', { signal, skipContext: true, fallback: "Couldn't load AWS profiles." })
 }
 
-// Get all context to AWS profile mappings
-export async function fetchContextAWSMappings(): Promise<ContextAWSMappingsResponse> {
-    const response = await fetch(`${API_BASE}/system/context/aws-mappings`)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch context AWS mappings')
-    }
-
-    return response.json()
+export function fetchContextAWSMappings(signal?: AbortSignal): Promise<ContextAWSMappingsResponse> {
+    return request('/system/context/aws-mappings', { signal, skipContext: true, fallback: "Couldn't load AWS profile mappings." })
 }
 
-// Set AWS profile for a specific context
-export async function setContextAWSProfile(
-    contextName: string,
-    awsProfile: string
-): Promise<SetAWSProfileResponse> {
-    const response = await fetch(`${API_BASE}/system/context/aws-profile`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contextName, awsProfile } as SetAWSProfileRequest),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to set AWS profile')
-    }
-
-    return response.json()
+export function setContextAWSProfile(contextName: string, awsProfile: string): Promise<SetAWSProfileResponse> {
+    const body: SetAWSProfileRequest = { contextName, awsProfile }
+    return request('/system/context/aws-profile', { method: 'POST', body, skipContext: true, fallback: "Couldn't save the AWS profile." })
 }
 
-// Trigger AWS SSO login for a profile
-export async function triggerSSOLogin(profile: string): Promise<SSOLoginResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso-login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile } as SSOLoginRequest),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to trigger SSO login')
-    }
-
-    return response.json()
+export function triggerSSOLogin(profile: string): Promise<SSOLoginResponse> {
+    const body: SSOLoginRequest = { profile }
+    return request('/aws/sso-login', { method: 'POST', body, skipContext: true, fallback: "Couldn't start the AWS SSO login." })
 }
 
-// ================== SSO Sync Types ==================
+// ---- Legacy SSO sync ----
 
 export interface SSOSessionInfo {
     name: string
@@ -127,70 +96,26 @@ export interface SSOSyncResponse {
     profiles: string[]
 }
 
-export interface SSOSyncError {
-    error: string
-    message: string
-}
-
 export interface SSOSessionLoginRequest {
     sessionName?: string
     startUrl?: string
     region?: string
 }
 
-// Fetch available SSO sessions from ~/.aws/config
-export async function fetchSSOSessions(): Promise<SSOSessionsResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/sessions`)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch SSO sessions')
-    }
-
-    return response.json()
+export function fetchSSOSessions(signal?: AbortSignal): Promise<SSOSessionsResponse> {
+    return request('/aws/sso/sessions', { signal, skipContext: true, fallback: "Couldn't load AWS SSO sessions." })
 }
 
-// Sync AWS SSO accounts and create profiles
-export async function syncSSOAccounts(req?: SSOSyncRequest): Promise<SSOSyncResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/sync`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req || {}),
-    })
-
-    if (!response.ok) {
-        const error = await response.json() as SSOSyncError
-        // Special handling for SSO_LOGIN_REQUIRED
-        if (error.error === 'SSO_LOGIN_REQUIRED') {
-            const ssoError = new Error(error.message) as Error & { code: string }
-            ssoError.code = 'SSO_LOGIN_REQUIRED'
-            throw ssoError
-        }
-        throw new Error(error.message || 'Failed to sync SSO accounts')
-    }
-
-    return response.json()
+export function syncSSOAccounts(req?: SSOSyncRequest): Promise<SSOSyncResponse> {
+    return request('/aws/sso/sync', { method: 'POST', body: req ?? {}, skipContext: true, fallback: "Couldn't sync AWS SSO accounts." })
 }
 
-// Trigger AWS SSO login for a session
-export async function triggerSSOSessionLogin(req: SSOSessionLoginRequest): Promise<SSOLoginResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to trigger SSO login')
-    }
-
-    return response.json()
+export function triggerSSOSessionLogin(req: SSOSessionLoginRequest): Promise<SSOLoginResponse> {
+    return request('/aws/sso/login', { method: 'POST', body: req, skipContext: true, fallback: "Couldn't start the AWS SSO login." })
 }
 
-// ================== Bridge-Managed SSO (Isolated Mode) ==================
+// ---- Bridge-managed SSO (sessions stored by Bridge, no AWS CLI) ----
 
-// Device authorization types
 export interface DeviceAuthRequest {
     startUrl: string
     region: string
@@ -202,17 +127,12 @@ export interface DeviceAuthResponse {
     verificationUriComplete: string
     expiresIn: number
     interval: number
-    deviceCode: string
-    clientId: string
-    clientSecret: string
+    /** Names this sign-in in the completion call. Works once. The device code and client secret stay in the backend. */
+    authorizationId: string
 }
 
 export interface CompleteAuthRequest {
-    startUrl: string
-    region: string
-    deviceCode: string
-    clientId: string
-    clientSecret: string
+    authorizationId: string
 }
 
 export interface TokenResponse {
@@ -223,29 +143,44 @@ export interface TokenResponse {
 
 export interface AuthStatusResponse {
     isLoggedIn: boolean
-    tokenExpiry?: string
+    /** Always present. Go's zero time (`0001-01-01T00:00:00Z`) when Bridge holds no token for the start URL. */
+    tokenExpiry: string
+    /** Whether Bridge renews the sign-in by itself. `tokenExpiry` is then not when the sign-in ends. */
+    renewable: boolean
 }
 
-// Session types
 export interface BridgeAccount {
     accountId: string
     accountName: string
     email?: string
-    roles: string[]
+    /** `null` when the stored session has no role list for the account (a nil Go slice). */
+    roles: string[] | null
 }
 
 export interface BridgeSession {
     name: string
     startUrl: string
     region: string
+    /** Whether Bridge holds a sign-in for the start URL that works right now or that it can renew. */
     isLoggedIn: boolean
+    /** Token expiry as recorded by the last sync. It is out of date after signing in again without a sync; trust `isLoggedIn`. */
     tokenExpiry?: string
+    /**
+     * `true` when Bridge renews the sign-in by itself, until the IAM Identity Center session ends. AWS does not
+     * tell when that is, so there is no end to show: `tokenExpiry` is only the end of one short-lived access token.
+     * Left out for a sign-in made before Bridge could renew them.
+     */
+    renewable?: boolean
+    /** `true` when a renewable sign-in cannot be renewed any more. Bridge does not know when that happened. */
+    sessionEnded?: boolean
     lastSynced?: string
-    accounts: BridgeAccount[]
+    /** Left out by the backend when the session has no accounts. */
+    accounts?: BridgeAccount[] | null
 }
 
 export interface BridgeSessionsResponse {
-    sessions: BridgeSession[]
+    /** `null` when there are no sessions (a nil Go slice). */
+    sessions: BridgeSession[] | null
     count: number
 }
 
@@ -255,7 +190,6 @@ export interface AddSessionRequest {
     region: string
 }
 
-// Context mapping types
 export interface ContextMappingRequest {
     contextName: string
     sessionName: string
@@ -265,168 +199,105 @@ export interface ContextMappingRequest {
 
 export interface BridgeContextMapping {
     contextName: string
+    /** `''` when the context is not in the kubeconfig Bridge has loaded. */
     clusterName: string
     sessionName: string
     accountId: string
+    /** Left out when no stored session lists the account. */
     accountName?: string
     roleName: string
     updatedAt: string
 }
 
 export interface BridgeContextMappingsResponse {
-    mappings: BridgeContextMapping[]
+    /** `null` when there are no mappings (a nil Go slice). */
+    mappings: BridgeContextMapping[] | null
     count: number
 }
 
-// Start device authorization flow
-export async function startDeviceAuth(req: DeviceAuthRequest): Promise<DeviceAuthResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/device/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to start device authorization')
-    }
-
-    return response.json()
+/** An account AWS listed but whose roles Bridge could not read. */
+export interface FailedAccount {
+    accountId: string
+    accountName: string
+    reason: string
+    /** True when the session still has the account, with the roles of an earlier sync. Otherwise it is missing from the session. */
+    previousRolesKept: boolean
 }
 
-// Complete device authorization (polls for token)
-export async function completeDeviceAuth(req: CompleteAuthRequest): Promise<TokenResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/device/complete`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to complete device authorization')
-    }
-
-    return response.json()
+export interface SessionSyncResponse {
+    success: boolean
+    message: string
+    accountsCount: number
+    failedAccounts: FailedAccount[]
 }
 
-// Check auth status (non-blocking)
-export async function checkAuthStatus(startUrl: string): Promise<AuthStatusResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/device/status?startUrl=${encodeURIComponent(startUrl)}`)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to check auth status')
-    }
-
-    return response.json()
+export interface SSOActionResponse {
+    success: boolean
+    message: string
 }
 
-// List Bridge-managed sessions
-export async function fetchBridgeSessions(): Promise<BridgeSessionsResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/sessions`)
+/** A mapping that was stored or deleted. That holds even when `connection` is `failed`. */
+export type MappingChangeResponse = SSOActionResponse & ConnectionResult
 
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch sessions')
-    }
+/**
+ * How long `POST /aws/sso/device/complete` waits for the approval before it gives up. The backend
+ * hard-codes five minutes, whatever lifetime AWS gave the code in `expiresIn`.
+ */
+export const DEVICE_AUTH_WAIT_SECONDS = 300
 
-    return response.json()
+/** Error code of a device authorisation that was not approved: denied, expired, or timed out. */
+export const TOKEN_CREATION_FAILED = 'TOKEN_CREATION_FAILED'
+
+/** Error code of a role mapping that was stored although the kubeconfig could not be edited. */
+export const KUBECONFIG_UPDATE_FAILED = 'KUBECONFIG_UPDATE_FAILED'
+
+/** What became of the connection when a mapping was stored but the request failed with `KUBECONFIG_UPDATE_FAILED`. */
+export function connectionOfStoredMapping(error: unknown): ConnectionResult | undefined {
+    if (!isApiError(error) || error.code !== KUBECONFIG_UPDATE_FAILED) return undefined
+    const { connection, reconnectError } = error.body as Partial<ConnectionResult>
+    return connection && { connection, reconnectError }
 }
 
-// Add a new Bridge-managed session
-export async function addBridgeSession(req: AddSessionRequest): Promise<{ success: boolean; message: string; accountsCount: number }> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        if (error.error === 'SSO_LOGIN_REQUIRED') {
-            const ssoError = new Error(error.message) as Error & { code: string }
-            ssoError.code = 'SSO_LOGIN_REQUIRED'
-            throw ssoError
-        }
-        throw new Error(error.message || 'Failed to add session')
-    }
-
-    return response.json()
+export function startDeviceAuth(req: DeviceAuthRequest, signal?: AbortSignal): Promise<DeviceAuthResponse> {
+    return request('/aws/sso/device/start', { method: 'POST', body: req, signal, skipContext: true, fallback: "Couldn't start AWS sign-in." })
 }
 
-// Sync a session's accounts
-export async function syncBridgeSession(sessionName: string): Promise<{ success: boolean; message: string; accountsCount: number }> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/sessions/${encodeURIComponent(sessionName)}/sync`, {
-        method: 'POST',
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        if (error.error === 'SSO_LOGIN_REQUIRED') {
-            const ssoError = new Error(error.message) as Error & { code: string }
-            ssoError.code = 'SSO_LOGIN_REQUIRED'
-            throw ssoError
-        }
-        throw new Error(error.message || 'Failed to sync session')
-    }
-
-    return response.json()
+/**
+ * Resolves once the user approves the sign-in in their browser. The backend polls AWS for as long
+ * as this request stays open, so abort `signal` to stop the polling.
+ */
+export function completeDeviceAuth(req: CompleteAuthRequest, signal?: AbortSignal): Promise<TokenResponse> {
+    return request('/aws/sso/device/complete', { method: 'POST', body: req, signal, skipContext: true, fallback: "AWS sign-in didn't complete." })
 }
 
-// Delete a Bridge-managed session
-export async function deleteBridgeSession(sessionName: string): Promise<{ success: boolean; message: string }> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/sessions/${encodeURIComponent(sessionName)}`, {
-        method: 'DELETE',
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to delete session')
-    }
-
-    return response.json()
+export function checkAuthStatus(startUrl: string, signal?: AbortSignal): Promise<AuthStatusResponse> {
+    return request('/aws/sso/device/status', { query: { startUrl }, signal, skipContext: true, fallback: "Couldn't check the AWS sign-in status." })
 }
 
-// List context mappings
-export async function fetchBridgeContextMappings(): Promise<BridgeContextMappingsResponse> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/context-mappings`)
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to fetch context mappings')
-    }
-
-    return response.json()
+export function fetchBridgeSessions(signal?: AbortSignal): Promise<BridgeSessionsResponse> {
+    return request('/aws/sso/bridge/sessions', { signal, skipContext: true, fallback: "Couldn't load AWS sessions." })
 }
 
-// Map a context to an AWS role
-export async function mapContextToRole(req: ContextMappingRequest): Promise<{ success: boolean; message: string }> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/context-mapping`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(req),
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to map context')
-    }
-
-    return response.json()
+export function addBridgeSession(req: AddSessionRequest): Promise<SessionSyncResponse> {
+    return request('/aws/sso/bridge/sessions', { method: 'POST', body: req, skipContext: true, fallback: "Couldn't add the AWS session." })
 }
 
-// Delete a context mapping
-export async function deleteContextMapping(contextName: string): Promise<{ success: boolean; message: string }> {
-    const response = await fetch(`${API_BASE}/aws/sso/bridge/context-mapping/${encodeURIComponent(contextName)}`, {
-        method: 'DELETE',
-    })
-
-    if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.message || 'Failed to delete mapping')
-    }
-
-    return response.json()
+export function syncBridgeSession(sessionName: string): Promise<SessionSyncResponse> {
+    return request(`/aws/sso/bridge/sessions/${seg(sessionName)}/sync`, { method: 'POST', skipContext: true, fallback: "Couldn't sync the AWS session." })
 }
 
+export function deleteBridgeSession(sessionName: string): Promise<SSOActionResponse> {
+    return request(`/aws/sso/bridge/sessions/${seg(sessionName)}`, { method: 'DELETE', skipContext: true, fallback: "Couldn't remove the AWS session." })
+}
+
+export function fetchBridgeContextMappings(signal?: AbortSignal): Promise<BridgeContextMappingsResponse> {
+    return request('/aws/sso/bridge/context-mappings', { signal, skipContext: true, fallback: "Couldn't load cluster-to-role mappings." })
+}
+
+export function mapContextToRole(req: ContextMappingRequest): Promise<MappingChangeResponse> {
+    return request('/aws/sso/bridge/context-mapping', { method: 'POST', body: req, skipContext: true, fallback: "Couldn't save the role mapping." })
+}
+
+export function deleteContextMapping(contextName: string): Promise<MappingChangeResponse> {
+    return request(`/aws/sso/bridge/context-mapping/${seg(contextName)}`, { method: 'DELETE', skipContext: true, fallback: "Couldn't remove the role mapping." })
+}

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -30,21 +29,15 @@ type ListNamespacesResponse struct {
 
 // ListNamespaces handles GET /api/v1/namespaces
 func (h *NamespaceHandler) ListNamespaces(c *gin.Context) {
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	namespaces, err := clientset.CoreV1().Namespaces().List(context.Background(), metav1.ListOptions{})
+	namespaces, err := clientset.CoreV1().Namespaces().List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
@@ -75,6 +68,8 @@ type ResourceQuotaInfo struct {
 	CpuUsagePercent    float64 `json:"cpuUsagePercent"`
 	MemoryUsagePercent float64 `json:"memoryUsagePercent"`
 	PodsUsagePercent   float64 `json:"podsUsagePercent"`
+	// Resources holds every limit the quota declares, sorted by name.
+	Resources []QuotaResource `json:"resources"`
 }
 
 // ResourceQuotasResponse represents the response
@@ -86,79 +81,78 @@ type ResourceQuotasResponse struct {
 func (h *NamespaceHandler) GetResourceQuotas(c *gin.Context) {
 	namespace := c.Param("namespace")
 
-	clientset, err := h.k8sService.GetClientset()
+	clientset, err := h.k8sService.GetClientset(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, ErrorResponse{
-			Error:   "CLIENT_NOT_READY",
-			Message: err.Error(),
-		})
+		respondK8sError(c, CodeClientNotReady, err)
 		return
 	}
 
-	quotas, err := clientset.CoreV1().ResourceQuotas(namespace).List(context.Background(), metav1.ListOptions{})
+	quotas, err := clientset.CoreV1().ResourceQuotas(namespace).List(c.Request.Context(), metav1.ListOptions{})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBERNETES_ERROR",
-			Message: err.Error(),
-		})
+		respondK8sError(c, "KUBERNETES_ERROR", err)
 		return
 	}
 
-	var quotaInfos []ResourceQuotaInfo
-	for _, q := range quotas.Items {
-		info := ResourceQuotaInfo{
-			Name:      q.Name,
-			Namespace: q.Namespace,
-		}
-
-		// Hard limits
-		if q.Status.Hard != nil {
-			if val, ok := q.Status.Hard[corev1.ResourceCPU]; ok {
-				info.HardCPU = val.String()
-			}
-			if val, ok := q.Status.Hard[corev1.ResourceMemory]; ok {
-				info.HardMemory = val.String()
-			}
-			if val, ok := q.Status.Hard[corev1.ResourcePods]; ok {
-				info.HardPods = val.String()
-			}
-		}
-
-		// Used
-		if q.Status.Used != nil {
-			// CPU
-			if hard, ok := q.Status.Hard[corev1.ResourceCPU]; ok {
-				if used, ok := q.Status.Used[corev1.ResourceCPU]; ok {
-					info.UsedCPU = used.String()
-					if hard.MilliValue() > 0 {
-						info.CpuUsagePercent = float64(used.MilliValue()) / float64(hard.MilliValue()) * 100
-					}
-				}
-			}
-
-			// Memory
-			if hard, ok := q.Status.Hard[corev1.ResourceMemory]; ok {
-				if used, ok := q.Status.Used[corev1.ResourceMemory]; ok {
-					info.UsedMemory = used.String()
-					if hard.Value() > 0 {
-						info.MemoryUsagePercent = float64(used.Value()) / float64(hard.Value()) * 100
-					}
-				}
-			}
-
-			// Pods
-			if hard, ok := q.Status.Hard[corev1.ResourcePods]; ok {
-				if used, ok := q.Status.Used[corev1.ResourcePods]; ok {
-					info.UsedPods = used.String()
-					if hard.Value() > 0 {
-						info.PodsUsagePercent = float64(used.Value()) / float64(hard.Value()) * 100
-					}
-				}
-			}
-		}
-
-		quotaInfos = append(quotaInfos, info)
+	quotaInfos := make([]ResourceQuotaInfo, 0, len(quotas.Items))
+	for i := range quotas.Items {
+		quotaInfos = append(quotaInfos, resourceQuotaInfo(&quotas.Items[i]))
 	}
 
 	c.JSON(http.StatusOK, ResourceQuotasResponse{Quotas: quotaInfos})
+}
+
+func resourceQuotaInfo(q *corev1.ResourceQuota) ResourceQuotaInfo {
+	info := ResourceQuotaInfo{
+		Name:      q.Name,
+		Namespace: q.Namespace,
+		Resources: quotaResources(q),
+	}
+
+	// Hard limits
+	if q.Status.Hard != nil {
+		if val, ok := q.Status.Hard[corev1.ResourceCPU]; ok {
+			info.HardCPU = val.String()
+		}
+		if val, ok := q.Status.Hard[corev1.ResourceMemory]; ok {
+			info.HardMemory = val.String()
+		}
+		if val, ok := q.Status.Hard[corev1.ResourcePods]; ok {
+			info.HardPods = val.String()
+		}
+	}
+
+	// Used
+	if q.Status.Used != nil {
+		// CPU
+		if hard, ok := q.Status.Hard[corev1.ResourceCPU]; ok {
+			if used, ok := q.Status.Used[corev1.ResourceCPU]; ok {
+				info.UsedCPU = used.String()
+				if hard.MilliValue() > 0 {
+					info.CpuUsagePercent = float64(used.MilliValue()) / float64(hard.MilliValue()) * 100
+				}
+			}
+		}
+
+		// Memory
+		if hard, ok := q.Status.Hard[corev1.ResourceMemory]; ok {
+			if used, ok := q.Status.Used[corev1.ResourceMemory]; ok {
+				info.UsedMemory = used.String()
+				if hard.Value() > 0 {
+					info.MemoryUsagePercent = float64(used.Value()) / float64(hard.Value()) * 100
+				}
+			}
+		}
+
+		// Pods
+		if hard, ok := q.Status.Hard[corev1.ResourcePods]; ok {
+			if used, ok := q.Status.Used[corev1.ResourcePods]; ok {
+				info.UsedPods = used.String()
+				if hard.Value() > 0 {
+					info.PodsUsagePercent = float64(used.Value()) / float64(hard.Value()) * 100
+				}
+			}
+		}
+	}
+
+	return info
 }
