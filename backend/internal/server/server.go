@@ -22,6 +22,7 @@ import (
 	"github.com/waiyan/bridge/internal/api/middleware"
 	"github.com/waiyan/bridge/internal/janitor"
 	"github.com/waiyan/bridge/internal/k8s"
+	"github.com/waiyan/bridge/internal/protection"
 	"github.com/waiyan/bridge/internal/streams"
 	"github.com/waiyan/bridge/internal/tunnel"
 )
@@ -84,6 +85,7 @@ type Server struct {
 
 	manager    *k8s.ClientManager
 	k8sService *k8s.Service
+	protection *protection.Store
 	janitor    *janitor.Janitor
 	tunnels    *tunnel.Manager
 	streams    *streams.Registry
@@ -141,12 +143,15 @@ func New(opts Options) (*Server, error) {
 	}
 	k8sService := k8s.NewService(manager)
 
+	protections := protection.NewStore()
+
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	s := &Server{
 		opts:       opts,
 		manager:    manager,
 		k8sService: k8sService,
-		janitor:    janitor.New(k8sService, janitorInterval),
+		protection: protections,
+		janitor:    janitor.New(k8sService, janitorInterval, protections.Locked),
 		tunnels:    tunnel.NewManager(k8sService),
 		streams:    streams.NewRegistry(),
 		baseCtx:    baseCtx,
@@ -193,6 +198,7 @@ func (s *Server) newEngine() *gin.Engine {
 		middleware.OriginValidation(origins),
 		middleware.SessionAuth(s.opts.AuthToken),
 		middleware.ContextGuard(s.manager.GetCurrentContext),
+		middleware.ProtectionGuard(s.manager.GetCurrentContext, s.protection.Locked, api.ChangesCluster),
 		middleware.BodyLimit(api.DefaultBodyLimit, api.BodyLimits()),
 	)
 
@@ -204,6 +210,7 @@ func (s *Server) newEngine() *gin.Engine {
 		K8sService: s.k8sService,
 		Tunnels:    s.tunnels,
 		Streams:    s.streams,
+		Protection: s.protection,
 		CheckOrigin: func(r *http.Request) bool {
 			return middleware.OriginAllowed(r, origins)
 		},

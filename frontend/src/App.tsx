@@ -7,6 +7,7 @@ import { ClusterBoundary, Layout, PageSkeleton, RouteErrorBoundary } from '@/com
 import { Toaster } from '@/components/ui/toast'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ClusterProvider, useActiveContext } from '@/context/ClusterContext'
+import { ProtectionProvider } from '@/context/ProtectionContext'
 import { SettingsProvider } from '@/context/SettingsContext'
 import { ThemeProvider, useTheme } from '@/context/ThemeContext'
 import { useSystemInfo } from '@/hooks'
@@ -108,7 +109,9 @@ function App() {
                     <TooltipProvider>
                         <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
                             <ClusterProvider>
-                                <AppShell />
+                                <ProtectionProvider>
+                                    <AppShell />
+                                </ProtectionProvider>
                             </ClusterProvider>
                         </BrowserRouter>
                         <Toaster position="bottom-right" />

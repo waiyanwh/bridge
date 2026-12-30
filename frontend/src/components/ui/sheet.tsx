@@ -2,6 +2,7 @@ import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { FileCode, Maximize2, Minimize2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { keepOpenForToasts } from "@/components/ui/dialog"
 import { Tooltip } from "@/components/ui/tooltip"
 
 import { cn } from "@/lib/utils"
@@ -107,7 +108,7 @@ function handleTerminalEscape(event: KeyboardEvent) {
 const SheetContent = React.forwardRef<
     React.ElementRef<typeof DialogPrimitive.Content>,
     SheetContentProps
->(({ side = "right", className, children, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, ...props }, ref) => {
+>(({ side = "right", className, children, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onInteractOutside, ...props }, ref) => {
     const { target, handleCloseAutoFocus } = useReturnFocus(onCloseAutoFocus)
     const [isMaximized, setIsMaximized] = React.useState(false)
     const context = React.useMemo(
@@ -139,6 +140,10 @@ const SheetContent = React.forwardRef<
                         if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus({ preventScroll: true })
                     }}
                     onCloseAutoFocus={handleCloseAutoFocus}
+                    onInteractOutside={(event) => {
+                        onInteractOutside?.(event)
+                        keepOpenForToasts(event)
+                    }}
                     onEscapeKeyDown={(event) => {
                         onEscapeKeyDown?.(event)
                         handleTerminalEscape(event)

@@ -1,18 +1,18 @@
 import { useId, useMemo, useState, type FormEvent } from 'react'
 import { Search } from 'lucide-react'
-import { KUBECONFIG_UPDATE_FAILED, isApiError, type BridgeContextMapping, type ContextInfo } from '@/api'
+import { KUBECONFIG_UPDATE_FAILED, connectionOfStoredMapping, isApiError, type BridgeContextMapping, type ContextInfo } from '@/api'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { EmptyState, ErrorState, InlineAlert } from '@/components/ui/state'
-import { toast } from '@/components/ui/toast'
 import { useCluster } from '@/context/ClusterContext'
 import { useBridgeContextMappings, useMapContextToRole } from '@/hooks'
 import { describeContext } from '@/lib/format'
 import type { RoleChoice } from './AccountList'
 import { ContextTarget } from './ContextTarget'
 import { eksClusterOf, mappingsOf, type EksCluster } from './model'
+import { useReportMappingChange } from './useReportMappingChange'
 
 interface MapRoleDialogProps {
     open: boolean
@@ -76,6 +76,7 @@ function MapRoleForm({ choice, mapRole, onSaved, onDone }: {
     const groupName = useId()
     const cluster = useCluster()
     const mappingsQuery = useBridgeContextMappings()
+    const report = useReportMappingChange()
     const [search, setSearch] = useState('')
     const [selected, setSelected] = useState<string | null>(null)
 
@@ -110,14 +111,20 @@ function MapRoleForm({ choice, mapRole, onSaved, onDone }: {
     const handleSubmit = (event: FormEvent) => {
         event.preventDefault()
         if (!option || alreadyMapped) return
+        const change = { contextName: option.context.name, clusterTitle: option.title, roleName }
         mapRole.mutate(
             { contextName: option.context.name, sessionName: session.name, accountId: account.accountId, roleName },
             {
-                onSuccess: () => {
-                    toast.success('Role mapped', { description: `Bridge uses ${roleName} for ${option.title} from its next connection to it.` })
+                onSuccess: (result) => {
+                    report(change, result)
                     // `onDone` still sees this request as pending, so close through a settled mutation.
                     mapRole.reset()
                     onSaved()
+                },
+                onError: (error) => {
+                    // The dialog stays open and says what happened to the kubeconfig; this is about the connection.
+                    const connection = connectionOfStoredMapping(error)
+                    if (connection?.connection === 'failed') report(change, connection)
                 },
             },
         )
@@ -269,15 +276,17 @@ function Consequences({ option, choice, alreadyMapped, isConnected }: { option: 
                 </InlineAlert>
             ) : null}
             {!session.isLoggedIn ? (
-                <InlineAlert tone="warning">The session {session.name} is not signed in. Bridge cannot connect to the cluster until you sign in.</InlineAlert>
-            ) : null}
-            {isConnected ? (
+                <InlineAlert tone="warning">
+                    The session {session.name} is not signed in. Bridge cannot connect to the cluster with this role until you sign in.
+                    {isConnected ? ' Until then it keeps its current connection to the cluster.' : ''}
+                </InlineAlert>
+            ) : isConnected ? (
                 <InlineAlert tone="info">
-                    Bridge is connected to this cluster now and keeps its current credentials. The role applies after you switch to another cluster and back, or restart Bridge.
+                    Bridge is connected to this cluster now and reconnects with the role right away. Open logs, shells and port forwards keep the credentials they started with.
                 </InlineAlert>
             ) : null}
             <p className="text-xs leading-5 text-muted-foreground">
-                From its next connection to this cluster, Bridge creates the EKS token itself with this role instead of running the credential command in your kubeconfig.
+                With the mapping, Bridge creates the EKS token for this cluster itself with this role instead of running the credential command in your kubeconfig.
                 Bridge also edits that command in the kubeconfig: its AWS profile setting is replaced with Bridge's AWS configuration, after a backup of the file is saved.
                 kubectl and other tools that use this context are affected by that edit.
             </p>

@@ -1,4 +1,5 @@
-import { request, seg } from './client'
+import { isApiError, request, seg } from './client'
+import type { ConnectionResult } from './cluster'
 
 /*
  * AWS endpoints are not tied to the active Kubernetes context, so every call here
@@ -144,6 +145,8 @@ export interface AuthStatusResponse {
     isLoggedIn: boolean
     /** Always present. Go's zero time (`0001-01-01T00:00:00Z`) when Bridge holds no token for the start URL. */
     tokenExpiry: string
+    /** Whether Bridge renews the sign-in by itself. `tokenExpiry` is then not when the sign-in ends. */
+    renewable: boolean
 }
 
 export interface BridgeAccount {
@@ -158,10 +161,18 @@ export interface BridgeSession {
     name: string
     startUrl: string
     region: string
-    /** Whether Bridge holds an unexpired sign-in token for the start URL right now. */
+    /** Whether Bridge holds a sign-in for the start URL that works right now or that it can renew. */
     isLoggedIn: boolean
     /** Token expiry as recorded by the last sync. It is out of date after signing in again without a sync; trust `isLoggedIn`. */
     tokenExpiry?: string
+    /**
+     * `true` when Bridge renews the sign-in by itself, until the IAM Identity Center session ends. AWS does not
+     * tell when that is, so there is no end to show: `tokenExpiry` is only the end of one short-lived access token.
+     * Left out for a sign-in made before Bridge could renew them.
+     */
+    renewable?: boolean
+    /** `true` when a renewable sign-in cannot be renewed any more. Bridge does not know when that happened. */
+    sessionEnded?: boolean
     lastSynced?: string
     /** Left out by the backend when the session has no accounts. */
     accounts?: BridgeAccount[] | null
@@ -225,6 +236,9 @@ export interface SSOActionResponse {
     message: string
 }
 
+/** A mapping that was stored or deleted. That holds even when `connection` is `failed`. */
+export type MappingChangeResponse = SSOActionResponse & ConnectionResult
+
 /**
  * How long `POST /aws/sso/device/complete` waits for the approval before it gives up. The backend
  * hard-codes five minutes, whatever lifetime AWS gave the code in `expiresIn`.
@@ -236,6 +250,13 @@ export const TOKEN_CREATION_FAILED = 'TOKEN_CREATION_FAILED'
 
 /** Error code of a role mapping that was stored although the kubeconfig could not be edited. */
 export const KUBECONFIG_UPDATE_FAILED = 'KUBECONFIG_UPDATE_FAILED'
+
+/** What became of the connection when a mapping was stored but the request failed with `KUBECONFIG_UPDATE_FAILED`. */
+export function connectionOfStoredMapping(error: unknown): ConnectionResult | undefined {
+    if (!isApiError(error) || error.code !== KUBECONFIG_UPDATE_FAILED) return undefined
+    const { connection, reconnectError } = error.body as Partial<ConnectionResult>
+    return connection && { connection, reconnectError }
+}
 
 export function startDeviceAuth(req: DeviceAuthRequest, signal?: AbortSignal): Promise<DeviceAuthResponse> {
     return request('/aws/sso/device/start', { method: 'POST', body: req, signal, skipContext: true, fallback: "Couldn't start AWS sign-in." })
@@ -273,10 +294,10 @@ export function fetchBridgeContextMappings(signal?: AbortSignal): Promise<Bridge
     return request('/aws/sso/bridge/context-mappings', { signal, skipContext: true, fallback: "Couldn't load cluster-to-role mappings." })
 }
 
-export function mapContextToRole(req: ContextMappingRequest): Promise<SSOActionResponse> {
+export function mapContextToRole(req: ContextMappingRequest): Promise<MappingChangeResponse> {
     return request('/aws/sso/bridge/context-mapping', { method: 'POST', body: req, skipContext: true, fallback: "Couldn't save the role mapping." })
 }
 
-export function deleteContextMapping(contextName: string): Promise<SSOActionResponse> {
+export function deleteContextMapping(contextName: string): Promise<MappingChangeResponse> {
     return request(`/aws/sso/bridge/context-mapping/${seg(contextName)}`, { method: 'DELETE', skipContext: true, fallback: "Couldn't remove the role mapping." })
 }

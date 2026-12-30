@@ -53,6 +53,11 @@ function useReturnFocus(onCloseAutoFocus?: (event: Event) => void) {
     return { target, handleCloseAutoFocus }
 }
 
+/** Toasts lie above dialogs. Using one is not a click beside the dialog, so it must not close it. */
+export function keepOpenForToasts(event: Event) {
+    if (event.target instanceof Element && event.target.closest('[data-sonner-toaster]')) event.preventDefault()
+}
+
 interface DialogContentProps extends React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
     /** Hide the built-in close button, for dialogs that render their own. */
     hideClose?: boolean
@@ -66,7 +71,7 @@ interface DialogContentProps extends React.ComponentPropsWithoutRef<typeof Dialo
 const DialogContent = React.forwardRef<
     React.ElementRef<typeof DialogPrimitive.Content>,
     DialogContentProps
->(({ className, children, hideClose = false, animated = true, onCloseAutoFocus, ...props }, ref) => {
+>(({ className, children, hideClose = false, animated = true, onCloseAutoFocus, onInteractOutside, ...props }, ref) => {
     const { target, handleCloseAutoFocus } = useReturnFocus(onCloseAutoFocus)
 
     return (
@@ -82,6 +87,10 @@ const DialogContent = React.forwardRef<
                 )}
                 {...props}
                 onCloseAutoFocus={handleCloseAutoFocus}
+                onInteractOutside={(event) => {
+                    onInteractOutside?.(event)
+                    keepOpenForToasts(event)
+                }}
             >
                 <RememberFocus target={target} />
                 {children}

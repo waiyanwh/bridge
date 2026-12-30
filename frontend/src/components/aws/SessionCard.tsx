@@ -10,7 +10,7 @@ import { formatCount, formatDateTime } from '@/lib/format'
 import { AccountList, type RoleChoice } from './AccountList'
 import { DeviceAuthorizationView } from './DeviceAuthorizationView'
 import { FailedAccounts } from './FailedAccounts'
-import { clusterNames, describeSession, formatSpan, parseTime } from './model'
+import { clusterNames, describeSession, formatSpan, parseTime, renewalHint } from './model'
 import { RemoveSessionDialog } from './RemoveSessionDialog'
 import { reportBackgroundSync } from './reportBackgroundSync'
 
@@ -30,6 +30,7 @@ export function SessionCard({ session, mappings, now, checkedAt, onChooseRole }:
     const titleId = useId()
     const status = describeSession(session, now, checkedAt)
     const signedIn = status.state === 'signed-in' || status.state === 'expiring'
+    const hint = renewalHint(session, status)
     const sync = useSyncBridgeSession()
     const auth = useDeviceAuthorization({ onBackgroundResult: reportBackgroundSync })
     const [signInOpen, setSignInOpen] = useState(false)
@@ -80,6 +81,7 @@ export function SessionCard({ session, mappings, now, checkedAt, onChooseRole }:
                         <StatusDot tone={status.tone} label={status.label} />
                         {status.detail ? <span className="tabular-nums text-muted-foreground">{status.detail}</span> : null}
                     </div>
+                    {hint ? <p className="mt-1 text-xs text-muted-foreground">{hint}</p> : null}
                     <p className="mt-1 text-xs text-muted-foreground">
                         Identity Center in <span className="font-mono">{session.region}</span>
                         {' · '}
@@ -94,7 +96,7 @@ export function SessionCard({ session, mappings, now, checkedAt, onChooseRole }:
                     {signedIn ? (
                         <>
                             <Button variant="outline" size="sm" onClick={syncAccounts} loading={sync.isPending}>Sync accounts</Button>
-                            {status.state === 'expiring' ? <Button variant="outline" size="sm" onClick={beginSignIn}>Sign in again</Button> : null}
+                            {hint ? <Button variant="outline" size="sm" onClick={beginSignIn}>Sign in again</Button> : null}
                         </>
                     ) : (
                         <Button size="sm" onClick={beginSignIn}>{status.state === 'expired' ? 'Sign in again' : 'Sign in'}</Button>

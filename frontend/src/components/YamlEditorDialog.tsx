@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { isApiError } from '@/api'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { ClusterTarget } from '@/components/resource/ClusterTarget'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -10,6 +11,7 @@ import { Kbd, MOD_KEY } from '@/components/ui/kbd'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorState, InlineAlert } from '@/components/ui/state'
 import { toast } from '@/components/ui/toast'
+import { useProtectionGate } from '@/context/ProtectionContext'
 import { useTheme } from '@/context/ThemeContext'
 import { useApplyResourceYaml, useResourceYaml } from '@/hooks'
 import { defineEditorThemes, EDITOR_THEMES, monaco } from '@/lib/monaco'
@@ -96,6 +98,7 @@ function EditorBody({ resourceType, namespace, name, group, version, onDirtyChan
     const { resolvedTheme } = useTheme()
     const query = useResourceYaml({ resourceType, namespace, name, group, version }, true)
     const apply = useApplyResourceYaml()
+    const { locked, requestUnlock } = useProtectionGate()
     const [draft, setDraft] = useState<string | null>(null)
     const [confirmApply, setConfirmApply] = useState(false)
     const [confirmReload, setConfirmReload] = useState(false)
@@ -112,7 +115,9 @@ function EditorBody({ resourceType, namespace, name, group, version, onDirtyChan
     const requestApply = useRef(() => {})
     useEffect(() => {
         requestApply.current = () => {
-            if (hasChanges && !apply.isPending) setConfirmApply(true)
+            if (!hasChanges || apply.isPending) return
+            if (locked) requestUnlock()
+            else setConfirmApply(true)
         }
     })
 
@@ -221,9 +226,9 @@ function EditorBody({ resourceType, namespace, name, group, version, onDirtyChan
                 </p>
                 <div className="ml-auto flex items-center gap-2">
                     <Button variant="outline" onClick={onCancel} disabled={apply.isPending}>Cancel</Button>
-                    <Button onClick={() => setConfirmApply(true)} disabled={!hasChanges || apply.isPending}>
+                    <GuardedButton onClick={() => setConfirmApply(true)} disabled={!hasChanges || apply.isPending}>
                         Apply…
-                    </Button>
+                    </GuardedButton>
                 </div>
             </div>
 
@@ -235,6 +240,7 @@ function EditorBody({ resourceType, namespace, name, group, version, onDirtyChan
                 confirmLabel="Apply to cluster"
                 onConfirm={submit}
                 isPending={apply.isPending}
+                changesCluster
             >
                 <ClusterTarget namespace={namespace} />
             </ConfirmDialog>

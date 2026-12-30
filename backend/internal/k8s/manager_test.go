@@ -1158,3 +1158,34 @@ func TestKubeconfigList(t *testing.T) {
 		t.Fatalf("error = %v, want one that names the missing files", err)
 	}
 }
+
+// Only a session that ended needs a new sign-in. A renewal that failed just now
+// works again by itself.
+func TestTokenErrorSuggestsASignInOnlyWhenItHelps(t *testing.T) {
+	for name, test := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"session ended":  {aws.ErrSignInRequired, true},
+		"renewal failed": {fmt.Errorf("wrapped: %w", aws.ErrRenewalFailed), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			tokens := newFakeTokens(clock)
+			tokens.Fail("alpha", test.err)
+			cm, err := newClientManager(managerOptions{
+				kubeconfigPath: writeTestKubeconfig(t, testKubeconfig),
+				lookupMapping:  mappingsFor("alpha"),
+				generateToken:  tokens.generate,
+				now:            clock.Now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = cm.GetClientset(context.Background())
+			if !errors.Is(err, ErrClientNotReady) || !errors.Is(err, test.err) || strings.Contains(err.Error(), "check your session expiry") != test.want {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}

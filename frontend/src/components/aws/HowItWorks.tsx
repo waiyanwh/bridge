@@ -13,7 +13,10 @@ export function HowItWorks() {
                     <span className="font-mono text-foreground">~/.bridge</span> on this machine, readable only by your user account.
                 </li>
                 <li>For a cluster with a role mapping, Bridge creates the EKS token itself with that role. Clusters without one keep using the credentials in your kubeconfig.</li>
-                <li>A sign-in is not renewed automatically. When it expires, sign in again; until then Bridge cannot connect to the clusters mapped to it.</li>
+                <li>
+                    Bridge renews a sign-in by itself until your IAM Identity Center session ends. The administrator of your organisation's Identity Center sets how long that is.
+                    Then sign in again; until you do, Bridge cannot connect to the clusters mapped to it.
+                </li>
             </ul>
         </section>
     )

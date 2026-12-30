@@ -5,9 +5,10 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { STREAM_CONTEXT_SWITCHED, getPodExecWebSocketUrl } from '@/api'
 import { ContainerPicker, useStreamContainer } from '@/components/logs'
-import { Button } from '@/components/ui/button'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { Kbd } from '@/components/ui/kbd'
 import { useCheckContext } from '@/context/ClusterContext'
+import { useProtectionGate } from '@/context/ProtectionContext'
 import { useTheme, type ResolvedTheme } from '@/context/ThemeContext'
 import { tokenToHex } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -69,6 +70,7 @@ export function Terminal({ namespace, podName, containers = NO_CONTAINERS, comma
     const [attempt, setAttempt] = useState(0)
     const { container, shown, choose } = useStreamContainer(containers)
     const checkContext = useCheckContext()
+    const { locked } = useProtectionGate()
 
     useEffect(() => {
         const host = hostRef.current
@@ -116,7 +118,10 @@ export function Terminal({ namespace, podName, containers = NO_CONTAINERS, comma
                 term.write(event.data instanceof ArrayBuffer ? decoder.decode(event.data, { stream: true }) : String(event.data))
             }
             socket.onerror = () => {
-                if (active) setState('error')
+                if (!active) return
+                setState('error')
+                // A browser does not say why a WebSocket was refused. The cluster may have been locked elsewhere.
+                checkContext()
             }
             socket.onclose = (event) => {
                 if (!active) return
@@ -181,15 +186,16 @@ export function Terminal({ namespace, podName, containers = NO_CONTAINERS, comma
                     </span>
                 )}
                 {ended ? (
-                    <Button variant="outline" size="sm" className="ml-auto h-8" onClick={() => setAttempt((value) => value + 1)}>
-                        <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <GuardedButton icon={RotateCw} variant="outline" size="sm" className="ml-auto h-8" onClick={() => setAttempt((value) => value + 1)}>
                         Reconnect
-                    </Button>
+                    </GuardedButton>
                 ) : null}
             </div>
             {state === 'error' ? (
                 <p role="alert" className="shrink-0 border-b bg-muted/40 px-3 py-2 text-xs text-status-danger">
-                    Couldn't open a shell in this container. It may not be running, may have no shell installed, or you may not be allowed to exec into it.
+                    {locked
+                        ? 'This cluster is protected, and a shell can change anything in it. Unlock the cluster to open one.'
+                        : "Couldn't open a shell in this container. It may not be running, may have no shell installed, or you may not be allowed to exec into it."}
                 </p>
             ) : null}
             {state === 'switched' ? (

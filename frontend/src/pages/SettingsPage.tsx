@@ -1,5 +1,6 @@
 import { Monitor, Moon, Sun } from 'lucide-react'
 import { AboutBridge } from '@/components/settings/AboutBridge'
+import { ProtectedContexts } from '@/components/settings/ProtectedContexts'
 import { SegmentedControl, type SegmentedOption } from '@/components/settings/SegmentedControl'
 import { SettingRow, SettingsSection } from '@/components/settings/SettingsSection'
 import { PageHeader } from '@/components/ui/page-header'
@@ -94,6 +95,10 @@ export function SettingsPage() {
                             <Switch id={controlId} aria-describedby={descriptionId} checked={showSystemNamespaces} onCheckedChange={setShowSystemNamespaces} />
                         )}
                     </SettingRow>
+                </SettingsSection>
+
+                <SettingsSection title="Protected contexts">
+                    <ProtectedContexts />
                 </SettingsSection>
 
                 <SettingsSection title="About">

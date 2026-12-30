@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { CalendarClock, Pause, Play } from 'lucide-react'
 import type { CronJobInfo } from '@/api'
 import { ResourceEvents } from '@/components/events'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { ClusterTarget, ResourceSheet, SheetSections, type ResourceSheetTab } from '@/components/resource'
-import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { DetailItem, DetailList, DetailSection } from '@/components/ui/detail'
 import { InlineAlert } from '@/components/ui/state'
@@ -172,13 +172,11 @@ function SuspendAction({ namespace, name, suspended, disabled = false }: Suspend
         )
     }
 
-    const Icon = suspended ? Play : Pause
     return (
         <>
-            <Button variant="outline" size="sm" onClick={ask} disabled={disabled}>
-                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+            <GuardedButton icon={suspended ? Play : Pause} variant="outline" size="sm" onClick={ask} disabled={disabled}>
                 {suspended ? 'Resume' : 'Suspend'}
-            </Button>
+            </GuardedButton>
             <ConfirmDialog
                 open={open}
                 onOpenChange={handleOpenChange}
@@ -187,6 +185,7 @@ function SuspendAction({ namespace, name, suspended, disabled = false }: Suspend
                 confirmLabel={copy.confirm}
                 onConfirm={confirm}
                 isPending={change.isPending}
+                changesCluster
             >
                 <ClusterTarget namespace={namespace} />
                 {change.isError ? <InlineAlert>{change.error.message}</InlineAlert> : null}

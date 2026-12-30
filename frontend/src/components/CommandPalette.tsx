@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from 'react'
-import { Check, FolderTree, Server, type LucideIcon } from 'lucide-react'
+import { Check, FolderTree, Lock, Server, type LucideIcon } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
     CommandDialog,
@@ -154,8 +154,9 @@ function PaletteContent({ onClose }: { onClose: () => void }) {
                     value: `cluster context ${entry.name} ${entry.cluster}`,
                     label: title,
                     text: `cluster context ${entry.name} ${entry.cluster}`,
-                    icon: Server,
+                    icon: entry.protected ? Lock : Server,
                     detail,
+                    note: entry.protected ? 'Protected' : undefined,
                     title: entry.name,
                     onSelect: () => selectContext(entry.name),
                 }

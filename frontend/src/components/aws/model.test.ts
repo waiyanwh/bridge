@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { BridgeContextMapping, BridgeSession } from '@/api'
 import { formatDateTime } from '@/lib/format'
-import { REGION_PATTERN, SESSION_NAME_PATTERN, clusterNames, describeSession, eksClusterOf, formatSpan, normaliseStartUrl, parseHttpUrl, parseTime, sessionFileName } from './model'
+import { REGION_PATTERN, SESSION_NAME_PATTERN, clusterNames, describeSession, eksClusterOf, formatSpan, normaliseStartUrl, parseHttpUrl, parseTime, renewalHint, sessionFileName } from './model'
 
 const NOW = Date.parse('2026-12-01T12:00:00Z')
 const MINUTE = 60_000
@@ -33,6 +33,34 @@ describe('describeSession', () => {
     it('copes with a session that never signed in', () => {
         expect(describeSession(session({ isLoggedIn: false }), NOW, NOW)).toMatchObject({ state: 'signed-out', detail: '' })
         expect(describeSession(session({ isLoggedIn: true }), NOW, NOW)).toMatchObject({ state: 'signed-in', detail: '' })
+    })
+})
+
+describe('a sign-in that renews itself', () => {
+    it('shows no end, whatever the access token says', () => {
+        for (const tokenExpiry of [undefined, at(43 * MINUTE), at(-MINUTE), at(-9 * 60 * MINUTE)]) {
+            // Checked before the token ran out: still not expired on the clock.
+            expect(describeSession(session({ renewable: true, tokenExpiry }), NOW, NOW - 2 * MINUTE)).toEqual({
+                state: 'signed-in', tone: 'success', label: 'Signed in', detail: 'Renews automatically',
+            })
+        }
+    })
+
+    it('does not guess when the session ended', () => {
+        for (const tokenExpiry of [undefined, at(2 * MINUTE), at(-9 * 60 * MINUTE)]) {
+            expect(describeSession(session({ isLoggedIn: false, sessionEnded: true, tokenExpiry }), NOW, NOW)).toEqual({
+                state: 'expired', tone: 'danger', label: 'Sign-in expired', detail: 'The IAM Identity Center session ended',
+            })
+        }
+    })
+
+    it('is suggested for a working sign-in that does not renew itself', () => {
+        const hint = (over: Partial<BridgeSession>) => renewalHint(session(over), describeSession(session(over), NOW, NOW))
+        expect(hint({ tokenExpiry: at(43 * MINUTE) })).toMatch(/^Sign in once more/)
+        expect(hint({ tokenExpiry: at(7 * 60 * MINUTE) })).toMatch(/^Sign in once more/)
+        expect(hint({ renewable: true, tokenExpiry: at(43 * MINUTE) })).toBe('')
+        expect(hint({ isLoggedIn: false, tokenExpiry: at(-MINUTE) })).toBe('')
+        expect(hint({ isLoggedIn: false, sessionEnded: true })).toBe('')
     })
 })
 

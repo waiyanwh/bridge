@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import { Sidebar } from './Sidebar'
-import { TopBar } from './TopBar'
+import { ProtectionStrip, TopBar } from './TopBar'
 
 interface LayoutProps {
     children: ReactNode
@@ -32,6 +32,7 @@ export function Layout({ children }: LayoutProps) {
             <Sidebar />
             <div className="flex min-w-0 flex-1 flex-col">
                 <TopBar />
+                <ProtectionStrip />
                 <main
                     id="main"
                     ref={mainRef}

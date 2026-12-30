@@ -1,6 +1,15 @@
 import { request } from './client'
 
-export interface ContextInfo {
+/** Whether changes to a context are refused, and since when they are allowed for a while. */
+export interface ProtectionInfo {
+    protected: boolean
+    /** Who decided it: the rule for production names, or the user. `null` when the context is not protected. */
+    protectedBy: 'default' | 'user' | null
+    /** RFC 3339. Present while a protected context is unlocked. */
+    unlockedUntil?: string
+}
+
+export interface ContextInfo extends ProtectionInfo {
     name: string
     cluster: string
     user: string
@@ -14,6 +23,8 @@ export interface ContextsResponse {
     currentCluster: string
     currentServer: string
     count?: number
+    /** Why the user's own list of protected contexts is not in effect, when it could not be used. */
+    protectionError?: string
 }
 
 export interface SwitchContextResponse {
@@ -67,6 +78,60 @@ export function switchContext(contextName: string): Promise<SwitchContextRespons
         body: { contextName },
         skipContext: true,
         fallback: `Couldn't switch to ${contextName}.`,
+    })
+}
+
+/** What a change to a context did to the connection Bridge is using. */
+export interface ConnectionResult {
+    /**
+     * `reconnected`: the context is the active one and its connection was rebuilt. `unchanged`: another
+     * context is active, so nothing had to be. `failed`: it could not be rebuilt; the previous connection is still used.
+     */
+    connection: 'reconnected' | 'unchanged' | 'failed'
+    /** Why, when `connection` is `failed`. */
+    reconnectError?: string
+}
+
+/** Rebuilds the connection to `contextName` if that is the active context. Never changes which one is active. */
+export function reloadContext(contextName: string): Promise<ConnectionResult> {
+    return request('/contexts/reload', {
+        method: 'POST',
+        body: { contextName },
+        skipContext: true,
+        fallback: `Couldn't reconnect to ${contextName}.`,
+    })
+}
+
+export interface ContextProtectionResponse extends ProtectionInfo {
+    contextName: string
+}
+
+/** Allows changes to a protected context for 1 to 60 minutes. */
+export function unlockContext(contextName: string, minutes: number): Promise<ContextProtectionResponse> {
+    return request('/contexts/unlock', {
+        method: 'POST',
+        body: { contextName, minutes },
+        skipContext: true,
+        fallback: `Couldn't unlock ${contextName}.`,
+    })
+}
+
+export function lockContext(contextName: string): Promise<ContextProtectionResponse> {
+    return request('/contexts/lock', {
+        method: 'POST',
+        body: { contextName },
+        skipContext: true,
+        fallback: `Couldn't lock ${contextName}.`,
+    })
+}
+
+/** Stores the user's decision about a context; `null` goes back to the rule for production names. */
+export function setContextProtection(contextName: string, isProtected: boolean | null): Promise<ContextProtectionResponse> {
+    return request('/contexts/protection', {
+        method: 'PUT',
+        body: { contextName, protected: isProtected },
+        skipContext: true,
+        fallback: `Couldn't change the protection of ${contextName}.`,
     })
 }
 

@@ -21,13 +21,17 @@ import (
 type AWSSSOHandler struct {
 	k8sService *k8s.Service
 	ssoClient  *aws.SSOClient
+	// reloadContext rebuilds the active connection if it is to the named
+	// context. Replaced in tests.
+	reloadContext func(ctx context.Context, contextName string) (reloaded bool, err error)
 }
 
 // NewAWSSSOHandler creates a new AWSSSOHandler
 func NewAWSSSOHandler(k8sService *k8s.Service) *AWSSSOHandler {
 	return &AWSSSOHandler{
-		k8sService: k8sService,
-		ssoClient:  aws.NewSSOClient(),
+		k8sService:    k8sService,
+		ssoClient:     aws.NewSSOClient(),
+		reloadContext: k8sService.GetManager().ReloadActiveContext,
 	}
 }
 
@@ -79,6 +83,12 @@ type SessionResponse struct {
 	TokenExpiry *time.Time             `json:"tokenExpiry,omitempty"`
 	LastSynced  *time.Time             `json:"lastSynced,omitempty"`
 	Accounts    []AccountWithRolesResp `json:"accounts,omitempty"`
+	// Renewable is true when Bridge renews the sign-in by itself. TokenExpiry
+	// is then only when the current access token ends, not the sign-in.
+	Renewable bool `json:"renewable,omitempty"`
+	// SessionEnded is true when such a sign-in cannot be renewed any more. When
+	// that happened is not known.
+	SessionEnded bool `json:"sessionEnded,omitempty"`
 }
 
 // AccountWithRolesResp represents an account with its roles
@@ -119,6 +129,14 @@ func syncResponse(message string, session *aws.SSOSession, failed []aws.FailedAc
 		failed = []aws.FailedAccount{} // an array in the API, never null
 	}
 	return SyncSessionResponse{Success: true, Message: message, AccountsCount: len(session.Accounts), FailedAccounts: failed}
+}
+
+// MappingChangeResponse is returned after a context mapping was stored or
+// deleted. The change is kept whatever became of the connection.
+type MappingChangeResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	ConnectionResult
 }
 
 // ContextMappingResponse represents a context mapping
@@ -252,6 +270,7 @@ func (h *AWSSSOHandler) CheckAuthStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"isLoggedIn":  status.IsLoggedIn,
 		"tokenExpiry": status.TokenExpiry,
+		"renewable":   status.Renewable,
 	})
 }
 
@@ -340,6 +359,9 @@ func (h *AWSSSOHandler) ListSessions(c *gin.Context) {
 			TokenExpiry: tokenExpiry,
 			LastSynced:  lastSynced,
 			Accounts:    accounts,
+
+			Renewable:    status != nil && status.Renewable,
+			SessionEnded: status != nil && status.SessionEnded,
 		})
 	}
 
@@ -432,7 +454,17 @@ func (h *AWSSSOHandler) DeleteSession(c *gin.Context) {
 	})
 }
 
-// MapContext handles POST /api/v1/aws/sso/context-mapping
+// applyMapping makes a stored or deleted mapping take effect when its context
+// is the active one: the connection was built with the previous identity.
+//
+// The mapping has already changed, so the reload is not cancelled together with
+// the request; otherwise closing the page would leave the old identity in use.
+// ReloadActiveContext limits how long it takes.
+func (h *AWSSSOHandler) applyMapping(c *gin.Context, contextName string) ConnectionResult {
+	return connectionResult(h.reloadContext(context.WithoutCancel(c.Request.Context()), contextName))
+}
+
+// MapContext handles POST /api/v1/aws/sso/bridge/context-mapping
 // Maps a Kubernetes context to an AWS SSO role
 func (h *AWSSSOHandler) MapContext(c *gin.Context) {
 	var req MapContextRequest
@@ -473,18 +505,25 @@ func (h *AWSSSOHandler) MapContext(c *gin.Context) {
 		return
 	}
 
-	// Update kubeconfig to use Bridge's config
-	if err := h.updateKubeconfigForBridge(req.ContextName, session); err != nil {
-		c.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error:   "KUBECONFIG_UPDATE_FAILED",
-			Message: err.Error(),
+	// Update kubeconfig to use Bridge's config. Bridge itself does not need
+	// that edit, so the stored mapping is applied also when it failed.
+	updateErr := h.updateKubeconfigForBridge(req.ContextName, session)
+	connection := h.applyMapping(c, req.ContextName)
+	if updateErr != nil {
+		c.JSON(http.StatusInternalServerError, struct {
+			ErrorResponse
+			ConnectionResult
+		}{
+			ErrorResponse{Error: "KUBECONFIG_UPDATE_FAILED", Message: updateErr.Error()},
+			connection,
 		})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": fmt.Sprintf("Context '%s' mapped to %s/%s", req.ContextName, req.AccountId, req.RoleName),
+	c.JSON(http.StatusOK, MappingChangeResponse{
+		Success:          true,
+		Message:          fmt.Sprintf("Context '%s' mapped to %s/%s", req.ContextName, req.AccountId, req.RoleName),
+		ConnectionResult: connection,
 	})
 }
 
@@ -537,7 +576,7 @@ func (h *AWSSSOHandler) ListContextMappings(c *gin.Context) {
 	})
 }
 
-// DeleteContextMapping handles DELETE /api/v1/aws/sso/context-mapping/*contextName
+// DeleteContextMapping handles DELETE /api/v1/aws/sso/bridge/context-mapping/*contextName
 // Removes a context mapping
 // Uses wildcard (*) to handle context names containing slashes (e.g., ARNs like arn:aws:eks:region:account:cluster/name)
 func (h *AWSSSOHandler) DeleteContextMapping(c *gin.Context) {
@@ -564,9 +603,10 @@ func (h *AWSSSOHandler) DeleteContextMapping(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": fmt.Sprintf("Mapping for context '%s' deleted", contextName),
+	c.JSON(http.StatusOK, MappingChangeResponse{
+		Success:          true,
+		Message:          fmt.Sprintf("Mapping for context '%s' deleted", contextName),
+		ConnectionResult: h.applyMapping(c, contextName),
 	})
 }
 
@@ -647,8 +687,11 @@ func (h *AWSSSOHandler) updateKubeconfigForBridge(contextName string, session *a
 
 // Helper to check for login required errors
 func isLoginRequiredError(err error) bool {
-	if err == nil {
-		return false
+	if err == nil || errors.Is(err, aws.ErrRenewalFailed) {
+		return false // the sign-in is still there; trying again is enough
+	}
+	if errors.Is(err, aws.ErrSignInRequired) {
+		return true
 	}
 	errStr := err.Error()
 	return strings.Contains(errStr, "no valid token") ||

@@ -47,6 +47,8 @@
 │   │   ├── k8s/                # client-go operations and the shared, context-aware client.
 │   │   ├── aws/                # SSO sessions, token storage, EKS token generation (aws/eks).
 │   │   ├── streams/            # Registry of open log/exec streams (closed on context switch).
+│   │   ├── protection/         # Protected contexts: name rule, user overrides, timed unlocks.
+│   │   ├── mcp/                # Read-only MCP server for AI agents (`bridge mcp`, stdio only).
 │   │   ├── tunnel/             # In-process port forwards.
 │   │   └── janitor/            # Cleans up expired Bridge-managed access grants.
 │   └── desktop/                # Desktop app: a separate Go module (Wails v3) around internal/server.

@@ -152,6 +152,29 @@ func (s *Storage) StoreToken(startUrl string, token *TokenResult) error {
 	return s.writeJSON(s.tokensDir(), hashStartUrl(startUrl)+".json", token)
 }
 
+// ReplaceToken stores next if the stored token is still previous, and returns
+// the token that is stored afterwards. A token that was stored in the meantime,
+// by a new sign-in or by another Bridge process, is not overwritten.
+func (s *Storage) ReplaceToken(startUrl string, previous, next *TokenResult) (*TokenResult, error) {
+	if s.baseErr != nil {
+		return nil, s.baseErr
+	}
+	storageMu.Lock()
+	defer storageMu.Unlock()
+
+	current, err := s.readToken(startUrl)
+	if err != nil {
+		return nil, err
+	}
+	if current.AccessToken != previous.AccessToken || current.RefreshToken != previous.RefreshToken {
+		return current, nil
+	}
+	if err := s.writeJSON(s.tokensDir(), hashStartUrl(startUrl)+".json", next); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
 // GetToken retrieves an access token for a start URL
 func (s *Storage) GetToken(startUrl string) (*TokenResult, error) {
 	if s.baseErr != nil {
@@ -160,6 +183,11 @@ func (s *Storage) GetToken(startUrl string) (*TokenResult, error) {
 	storageMu.RLock()
 	defer storageMu.RUnlock()
 
+	return s.readToken(startUrl)
+}
+
+// readToken loads the token of a start URL. The caller holds storageMu.
+func (s *Storage) readToken(startUrl string) (*TokenResult, error) {
 	filename := hashStartUrl(startUrl) + ".json"
 	path := filepath.Join(s.tokensDir(), filename)
 

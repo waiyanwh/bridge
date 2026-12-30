@@ -12,8 +12,9 @@ function Toaster({ ...props }: ToasterProps) {
             className="toaster group"
             toastOptions={{
                 classNames: {
+                    // An open dialog turns pointer events off for everything outside it; a toast's button must still work.
                     toast:
-                        'group toast group-[.toaster]:bg-surface-raised group-[.toaster]:text-foreground group-[.toaster]:border-border group-[.toaster]:shadow-lg',
+                        'group toast pointer-events-auto group-[.toaster]:bg-surface-raised group-[.toaster]:text-foreground group-[.toaster]:border-border group-[.toaster]:shadow-lg',
                     title: '[overflow-wrap:anywhere]',
                     description: 'group-[.toast]:text-muted-foreground [overflow-wrap:anywhere]',
                     actionButton:

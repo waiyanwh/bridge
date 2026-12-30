@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type FormEvent, type RefObject } from 'react'
 import { Diff, Minus, Plus, RotateCw } from 'lucide-react'
 import type { RestartableWorkload, ScalableWorkload } from '@/api'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { ClusterTarget } from '@/components/resource/ClusterTarget'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -71,10 +72,9 @@ function RestartAction({ kind, namespace, name, disabled }: Omit<WorkloadActions
 
     return (
         <>
-            <Button variant="outline" size="sm" onClick={() => setOpen(true)} disabled={disabled}>
-                <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <GuardedButton icon={RotateCw} variant="outline" size="sm" onClick={() => setOpen(true)} disabled={disabled}>
                 Restart
-            </Button>
+            </GuardedButton>
             <ConfirmDialog
                 open={open}
                 onOpenChange={handleOpenChange}
@@ -83,6 +83,7 @@ function RestartAction({ kind, namespace, name, disabled }: Omit<WorkloadActions
                 confirmLabel={`Restart ${KIND_LABEL[kind]}`}
                 onConfirm={confirm}
                 isPending={restart.isPending}
+                changesCluster
             >
                 <ClusterTarget namespace={namespace} />
                 {restart.isError ? <InlineAlert>{restart.error.message}</InlineAlert> : null}
@@ -114,10 +115,9 @@ function ScaleAction({ kind, namespace, name, replicas, disabled }: ScaleActionP
     return (
         <Popover open={open} onOpenChange={handleOpenChange}>
             <PopoverTrigger asChild>
-                <Button variant="outline" size="sm" disabled={disabled}>
-                    <Diff className="h-3.5 w-3.5" aria-hidden="true" />
+                <GuardedButton icon={Diff} variant="outline" size="sm" disabled={disabled}>
                     Scale
-                </Button>
+                </GuardedButton>
             </PopoverTrigger>
             <PopoverContent
                 className="w-72"
@@ -217,9 +217,9 @@ function ScaleForm({
             {scale.isError ? <InlineAlert>{scale.error.message}</InlineAlert> : null}
             <div className="flex justify-end gap-2">
                 <Button type="button" variant="outline" size="sm" onClick={onDone} disabled={scale.isPending}>Cancel</Button>
-                <Button type="submit" size="sm" disabled={!changed} loading={scale.isPending}>
+                <GuardedButton type="submit" size="sm" disabled={!changed} loading={scale.isPending}>
                     Scale
-                </Button>
+                </GuardedButton>
             </div>
         </form>
     )

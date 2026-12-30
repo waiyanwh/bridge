@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { FileKey, ShieldOff, Users } from 'lucide-react'
 import type { BridgeAccessUser } from '@/api'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { ClusterTarget, QueryBoundary, ResourceSheet, SheetSections } from '@/components/resource'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -8,6 +9,7 @@ import { DetailItem, DetailList, DetailSection } from '@/components/ui/detail'
 import { Skeleton } from '@/components/ui/skeleton'
 import { InlineAlert } from '@/components/ui/state'
 import { toast } from '@/components/ui/toast'
+import { useProtectionGate } from '@/context/ProtectionContext'
 import { useRevokeAccess, useRoles } from '@/hooks'
 import { formatDateTime } from '@/lib/format'
 import { createdAtIso, expiresAtText, GrantStatus } from './grantColumns'
@@ -32,6 +34,7 @@ const mono = 'font-mono text-[0.8125rem]'
 export function GrantDetailSheet({ grant, open, onOpenChange, isGone = false, onRefresh }: GrantDetailSheetProps) {
     const now = useMinuteClock()
     const revoked = useRef(false)
+    const { locked } = useProtectionGate()
     if (!grant) return null
     const expiry = grantExpiry(grant, now)
     const created = parseGrantTime(grant.createdAt)
@@ -74,8 +77,9 @@ export function GrantDetailSheet({ grant, open, onOpenChange, isGone = false, on
                 {expiry.state === 'expired' && !isGone ? (
                     <InlineAlert tone="warning">
                         This grant expired on {expiresAtText(grant)}, and no token issued for it was valid past that
-                        time. Bridge removes expired grants every {CLEANUP_INTERVAL_MINUTES} minutes while it runs and
-                        is connected to this cluster; revoke this one to remove it now.
+                        time. {locked
+                            ? 'Bridge does not remove it while this cluster is protected. Unlock the cluster to have it removed, or to revoke it yourself.'
+                            : `Bridge removes expired grants every ${CLEANUP_INTERVAL_MINUTES} minutes while it runs and is connected to this cluster; revoke this one to remove it now.`}
                     </InlineAlert>
                 ) : null}
                 {expiry.state === 'unreadable' ? (
@@ -218,10 +222,9 @@ function RevokeAction({ grant, expiry, disabled, onRevoked, onFailed }: RevokeAc
 
     return (
         <>
-            <Button variant="outline" size="sm" onClick={() => setOpen(true)} disabled={disabled}>
-                <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+            <GuardedButton icon={ShieldOff} variant="outline" size="sm" onClick={() => setOpen(true)} disabled={disabled}>
                 Revoke access
-            </Button>
+            </GuardedButton>
             <ConfirmDialog
                 open={open}
                 onOpenChange={handleOpenChange}
@@ -246,6 +249,7 @@ function RevokeAction({ grant, expiry, disabled, onRevoked, onFailed }: RevokeAc
                 tone="danger"
                 onConfirm={confirm}
                 isPending={revoke.isPending}
+                changesCluster
             >
                 <ClusterTarget namespace={grant.namespace} />
                 {revoke.isError ? <InlineAlert>{revoke.error.message}</InlineAlert> : null}

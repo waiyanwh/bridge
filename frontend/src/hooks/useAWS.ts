@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import {
     DEVICE_AUTH_WAIT_SECONDS,
     TOKEN_CREATION_FAILED,
@@ -23,6 +23,8 @@ import {
     fetchBridgeContextMappings,
     mapContextToRole,
     deleteContextMapping,
+    connectionOfStoredMapping,
+    reloadContext,
     type AWSProfilesResponse,
     type ContextAWSMappingsResponse,
     type SSOSessionsResponse,
@@ -34,9 +36,11 @@ import {
     type AddSessionRequest,
     type BridgeContextMappingsResponse,
     type ContextMappingRequest,
-    type SSOActionResponse,
+    type ConnectionResult,
+    type MappingChangeResponse,
     type FailedAccount,
 } from '@/api'
+import { CLUSTER_SCOPE, CONTEXTS_KEY } from '@/context/ClusterContext'
 import { usePollInterval } from './usePollInterval'
 import { useQueryKeepingError } from './useQueryKeepingError'
 
@@ -373,15 +377,33 @@ export function useBridgeContextMappings() {
     })
 }
 
+/** Loads again what the identity Bridge uses for a cluster decides: after a reconnect, all cluster data. */
+function refreshConnection(queryClient: QueryClient, result: ConnectionResult | undefined) {
+    void queryClient.invalidateQueries({ queryKey: CONTEXTS_KEY })
+    // The context keeps its name, so its cached answers (or errors) from the previous identity keep their keys.
+    if (result?.connection === 'reconnected') void queryClient.invalidateQueries({ queryKey: [CLUSTER_SCOPE] })
+}
+
+/** Tries again to reconnect with a mapping that is already stored. */
+export function useReloadContext() {
+    const queryClient = useQueryClient()
+
+    return useMutation<ConnectionResult, Error, string>({
+        mutationFn: reloadContext,
+        onSuccess: (result) => refreshConnection(queryClient, result),
+    })
+}
+
 export function useMapContextToRole() {
     const queryClient = useQueryClient()
 
-    return useMutation<SSOActionResponse, Error, ContextMappingRequest>({
+    return useMutation<MappingChangeResponse, Error, ContextMappingRequest>({
         mutationFn: (req) => mapContextToRole(req),
         // Also after a failure: the backend stores the mapping before it edits the kubeconfig,
         // so a failed request can still have added it.
-        onSettled: () => {
+        onSettled: (result, error) => {
             queryClient.invalidateQueries({ queryKey: BRIDGE_CONTEXT_MAPPINGS_KEY })
+            refreshConnection(queryClient, result ?? connectionOfStoredMapping(error))
         },
     })
 }
@@ -389,10 +411,11 @@ export function useMapContextToRole() {
 export function useDeleteContextMapping() {
     const queryClient = useQueryClient()
 
-    return useMutation<SSOActionResponse, Error, string>({
+    return useMutation<MappingChangeResponse, Error, string>({
         mutationFn: (contextName) => deleteContextMapping(contextName),
-        onSuccess: () => {
+        onSuccess: (result) => {
             queryClient.invalidateQueries({ queryKey: BRIDGE_CONTEXT_MAPPINGS_KEY })
+            refreshConnection(queryClient, result)
         },
     })
 }

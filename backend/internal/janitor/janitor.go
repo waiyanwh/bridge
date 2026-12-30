@@ -26,10 +26,18 @@ const (
 	cleanupTimeout = 2 * time.Minute
 )
 
-// Janitor periodically cleans up expired Bridge access resources
+// Janitor periodically cleans up expired Bridge access resources. It deletes
+// nothing in a context that is locked: nobody asked for that change at that
+// moment. The grants stay until the context is unlocked, but the tokens issued
+// for them expire on their own.
 type Janitor struct {
 	k8sService *k8s.Service
 	interval   time.Duration
+	locked     func(contextName string) bool
+
+	// reportedLocked holds the contexts whose skipped cleanup has been logged
+	// since they were last found unlocked. Only the cleanup goroutine uses it.
+	reportedLocked map[string]bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -37,14 +45,17 @@ type Janitor struct {
 	stopOnce  sync.Once
 }
 
-// New creates a new Janitor instance
-func New(k8sService *k8s.Service, interval time.Duration) *Janitor {
+// New creates a new Janitor instance. locked reports whether changes to a
+// context are refused right now (protection.Store.Locked).
+func New(k8sService *k8s.Service, interval time.Duration, locked func(contextName string) bool) *Janitor {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Janitor{
-		k8sService: k8sService,
-		interval:   interval,
-		ctx:        ctx,
-		cancel:     cancel,
+		k8sService:     k8sService,
+		interval:       interval,
+		locked:         locked,
+		reportedLocked: make(map[string]bool),
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 }
 
@@ -96,10 +107,19 @@ func (j *Janitor) cleanup() {
 		return
 	}
 
+	if j.locked(active.Context) {
+		if !j.reportedLocked[active.Context] {
+			j.reportedLocked[active.Context] = true
+			log.Printf("[Janitor] Context %q is protected, skipping cleanup until it is unlocked", active.Context)
+		}
+		return
+	}
+	delete(j.reportedLocked, active.Context)
+
 	ctx, cancel := context.WithTimeout(j.ctx, cleanupTimeout)
 	defer cancel()
 
-	cleanedUp, err := CleanupExpired(ctx, active.Clientset, time.Now())
+	cleanedUp, err := CleanupExpired(ctx, active.Clientset, time.Now(), func() bool { return !j.locked(active.Context) })
 	if err != nil {
 		log.Printf("[Janitor] Cleanup in context %q incomplete: %v", active.Context, err)
 	}
@@ -115,7 +135,10 @@ func (j *Janitor) cleanup() {
 // A grant is only removed when its expiry is present and parses as RFC 3339:
 // a missing annotation means permanent access, and an unreadable one is
 // reported and left alone rather than guessed at.
-func CleanupExpired(ctx context.Context, clientset kubernetes.Interface, now time.Time) (int, error) {
+//
+// mayDelete is asked before each grant, because the context can be locked while
+// the cleanup runs; the rest is then left for a later pass.
+func CleanupExpired(ctx context.Context, clientset kubernetes.Interface, now time.Time, mayDelete func() bool) (int, error) {
 	// List all ServiceAccounts with Bridge label across all namespaces
 	labelSelector := LabelManagedBy + "=" + ManagedByBridge
 
@@ -162,6 +185,10 @@ func CleanupExpired(ctx context.Context, clientset kubernetes.Interface, now tim
 		if !strings.HasSuffix(sa.Name, "-sa") {
 			log.Printf("[Janitor] Expired ServiceAccount %s/%s is not named like a Bridge grant, leaving it alone", sa.Namespace, sa.Name)
 			continue
+		}
+
+		if !mayDelete() {
+			break
 		}
 
 		log.Printf("[Janitor] Cleaning up expired access for %s/%s (expired at %s)", sa.Namespace, sa.Name, expiresAtStr)

@@ -64,11 +64,9 @@ const (
 )
 
 func main() {
-	// A login shell runs this binary with printEnvFlag to hand over its
-	// environment; see shellenv_unix.go.
-	if len(os.Args) == 2 && os.Args[1] == printEnvFlag {
-		printEnvironment(os.Stdout)
-		return
+	// Before anything of the toolkit: these need no window.
+	if code, handled := runWithoutWindow(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
 	}
 
 	var (

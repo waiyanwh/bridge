@@ -57,7 +57,9 @@ type DeviceAuthorization struct {
 	Interval                int32
 }
 
-// TokenResult contains the access token after successful authorization
+// TokenResult contains the access token after successful authorization, with what
+// is needed to renew it. This is the content of a token file; it never leaves
+// the backend.
 type TokenResult struct {
 	AccessToken  string    `json:"accessToken"`
 	TokenType    string    `json:"tokenType"`
@@ -65,6 +67,15 @@ type TokenResult struct {
 	RefreshToken string    `json:"refreshToken,omitempty"`
 	StartUrl     string    `json:"startUrl"`
 	Region       string    `json:"region"`
+
+	// The client registration the refresh token belongs to. Missing in files
+	// written by earlier versions of Bridge.
+	ClientId        string    `json:"clientId,omitempty"`
+	ClientSecret    string    `json:"clientSecret,omitempty"`
+	ClientExpiresAt time.Time `json:"clientExpiresAt,omitzero"`
+
+	// Ended is set when AWS refused to renew the sign-in.
+	Ended bool `json:"ended,omitempty"`
 }
 
 // Account represents an AWS account accessible via SSO
@@ -106,6 +117,12 @@ type SessionStatus struct {
 	IsLoggedIn  bool      `json:"isLoggedIn"`
 	TokenExpiry time.Time `json:"tokenExpiry,omitempty"`
 	LastSynced  time.Time `json:"lastSynced,omitempty"`
+	// Renewable is true when Bridge renews the access token by itself, so that
+	// TokenExpiry is not when the sign-in ends.
+	Renewable bool `json:"renewable,omitempty"`
+	// SessionEnded is true when a renewable sign-in cannot be renewed any more.
+	// Bridge does not know when that happened.
+	SessionEnded bool `json:"sessionEnded,omitempty"`
 }
 
 // StartDeviceAuthorization initiates the device authorization flow using native AWS SDK
@@ -138,12 +155,17 @@ func (c *SSOClient) StartDeviceAuthorization(ctx context.Context, startUrl, regi
 	// Usually there is no such file; a leftover is not worth failing for.
 	_ = c.storage.DeletePendingAuth(startUrl)
 
+	var clientExpiresAt time.Time
+	if registerOutput.ClientSecretExpiresAt > 0 {
+		clientExpiresAt = time.Unix(registerOutput.ClientSecretExpiresAt, 0)
+	}
 	id, err := c.pending.add(pendingAuthorization{
-		deviceCode:   aws.ToString(authOutput.DeviceCode),
-		clientId:     aws.ToString(registerOutput.ClientId),
-		clientSecret: aws.ToString(registerOutput.ClientSecret),
-		startUrl:     startUrl,
-		region:       region,
+		deviceCode:      aws.ToString(authOutput.DeviceCode),
+		clientId:        aws.ToString(registerOutput.ClientId),
+		clientSecret:    aws.ToString(registerOutput.ClientSecret),
+		clientExpiresAt: clientExpiresAt,
+		startUrl:        startUrl,
+		region:          region,
 	}, time.Duration(authOutput.ExpiresIn)*time.Second)
 	if err != nil {
 		return nil, err
@@ -279,6 +301,10 @@ func (c *SSOClient) pollForToken(ctx context.Context, auth pendingAuthorization,
 				RefreshToken: aws.ToString(tokenOutput.RefreshToken),
 				StartUrl:     auth.startUrl,
 				Region:       auth.region,
+
+				ClientId:        auth.clientId,
+				ClientSecret:    auth.clientSecret,
+				ClientExpiresAt: auth.clientExpiresAt,
 			}
 
 			// Store the token
@@ -410,13 +436,9 @@ type FailedAccount struct {
 // returned as it is when the roles of no account at all could be read.
 func (c *SSOClient) SyncSession(ctx context.Context, sessionName, startUrl, region string) (session *SSOSession, failed []FailedAccount, err error) {
 	// Get token for this session
-	token, err := c.storage.GetToken(startUrl)
+	token, err := c.validToken(ctx, startUrl)
 	if err != nil {
-		return nil, nil, fmt.Errorf("no valid token found: %w (please login first)", err)
-	}
-
-	if token.ExpiresAt.Before(time.Now()) {
-		return nil, nil, fmt.Errorf("token expired, please login again")
+		return nil, nil, err
 	}
 
 	api, err := c.newSSOAPI(ctx, region)
@@ -566,9 +588,33 @@ func (c *SSOClient) ListSessions() ([]SSOSession, error) {
 	return c.storage.ListSessions()
 }
 
-// DeleteSession removes a stored session
+// DeleteSession removes a stored session, and with it the sign-in it used:
+// the token file holds a refresh token and a client secret that would
+// otherwise stay usable on disk after the session is gone. The sign-in is kept
+// while another session uses the same start URL.
 func (c *SSOClient) DeleteSession(sessionName string) error {
-	return c.storage.DeleteSession(sessionName)
+	session, err := c.storage.GetSession(sessionName)
+	if err != nil {
+		// Nothing readable to take the start URL from; remove what there is.
+		return c.storage.DeleteSession(sessionName)
+	}
+	if err := c.storage.DeleteSession(sessionName); err != nil {
+		return err
+	}
+
+	remaining, err := c.storage.ListSessions()
+	if err != nil {
+		return fmt.Errorf("session removed, but its sign-in was kept: %w", err)
+	}
+	for _, other := range remaining {
+		if other.StartUrl == session.StartUrl {
+			return nil
+		}
+	}
+	if err := c.storage.DeleteToken(session.StartUrl); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("session removed, but its sign-in could not be deleted: %w", err)
+	}
+	return nil
 }
 
 // roleProfile is one AWS profile of the generated config.
@@ -576,7 +622,7 @@ type roleProfile struct {
 	session *SSOSession
 	account *AccountWithRoles
 	role    string
-	api     ssoAPI
+	api     ssoAPI // nil when there is no access token to ask with at the moment
 	token   string
 	creds   *RoleCredentials // nil when AWS did not issue any
 	gone    bool             // AWS says the role is not available any more
@@ -603,30 +649,33 @@ func (c *SSOClient) GenerateBridgeConfig(ctx context.Context) error {
 	for i := range sessions {
 		session := &sessions[i]
 		// Get the token for this session
-		token, err := c.storage.GetToken(session.StartUrl)
-		if err != nil {
-			log.Printf("Warning: no token for session %s, skipping credential generation", session.Name)
+		var api ssoAPI // stays nil when the sign-in cannot be renewed just now
+		var accessToken string
+		token, err := c.validToken(ctx, session.StartUrl)
+		switch {
+		case err == nil:
+			accessToken = token.AccessToken
+			if api, err = c.newSSOAPI(ctx, session.Region); err != nil {
+				return err
+			}
+		case errors.Is(err, ErrRenewalFailed):
+			log.Printf("Warning: keeping the previous credentials of session %s: %v", session.Name, err)
+		default:
+			log.Printf("Warning: session %s is not signed in, skipping credential generation", session.Name)
 			continue
-		}
-
-		if token.ExpiresAt.Before(time.Now()) {
-			log.Printf("Warning: token expired for session %s, skipping credential generation", session.Name)
-			continue
-		}
-
-		api, err := c.newSSOAPI(ctx, session.Region)
-		if err != nil {
-			return err
 		}
 		for j := range session.Accounts {
 			for _, role := range session.Accounts[j].Roles {
-				profiles = append(profiles, roleProfile{session: session, account: &session.Accounts[j], role: role, api: api, token: token.AccessToken})
+				profiles = append(profiles, roleProfile{session: session, account: &session.Accounts[j], role: role, api: api, token: accessToken})
 			}
 		}
 	}
 
 	forEachBounded(ctx, len(profiles), maxConcurrentAWSCalls, func(i int) {
 		p := &profiles[i]
+		if p.api == nil {
+			return
+		}
 		// Get temporary credentials using the "Leapp secret"
 		creds, err := getRoleCredentials(ctx, p.api, p.token, p.account.AccountId, p.role)
 		if err != nil {
@@ -688,13 +737,9 @@ func (c *SSOClient) GenerateProfileCredentials(ctx context.Context, sessionName,
 		return nil, "", fmt.Errorf("session not found: %w", err)
 	}
 
-	token, err := c.storage.GetToken(session.StartUrl)
+	token, err := c.validToken(ctx, session.StartUrl)
 	if err != nil {
-		return nil, "", fmt.Errorf("no valid token: %w (please login first)", err)
-	}
-
-	if token.ExpiresAt.Before(time.Now()) {
-		return nil, "", fmt.Errorf("token expired, please login again")
+		return nil, "", err
 	}
 
 	// Find the account name for the profile name
@@ -747,7 +792,9 @@ func GetBridgeCredentialsPath() string {
 	return filepath.Join(homeDir, ".bridge", "aws", "credentials")
 }
 
-// GetSessionStatus checks if a session has a valid token
+// GetSessionStatus tells whether a start URL is signed in, from the stored token
+// alone. An expired access token that can be renewed counts as signed in; it is
+// renewed by the next call that needs it, not here.
 func (c *SSOClient) GetSessionStatus(startUrl string) (*SessionStatus, error) {
 	token, err := c.storage.GetToken(startUrl)
 
@@ -760,7 +807,10 @@ func (c *SSOClient) GetSessionStatus(startUrl string) (*SessionStatus, error) {
 		return status, nil
 	}
 
-	status.IsLoggedIn = token.ExpiresAt.After(time.Now())
+	now := time.Now()
+	status.Renewable = token.renewable(now)
+	status.IsLoggedIn = token.usable(now) || status.Renewable
+	status.SessionEnded = !status.IsLoggedIn && (token.Ended || token.hasRefreshData())
 	status.TokenExpiry = token.ExpiresAt
 	status.Region = token.Region
 

@@ -21,14 +21,16 @@ const (
 )
 
 // pendingAuthorization is everything needed to exchange an approved device
-// authorization for a token. It never leaves the process.
+// authorization for a token. It never leaves the process, except that the client
+// registration is stored with the token once there is one.
 type pendingAuthorization struct {
-	deviceCode   string
-	clientId     string
-	clientSecret string
-	startUrl     string
-	region       string
-	expiresAt    time.Time
+	deviceCode      string
+	clientId        string
+	clientSecret    string
+	clientExpiresAt time.Time // zero when AWS did not say
+	startUrl        string
+	region          string
+	expiresAt       time.Time
 }
 
 // pendingAuthorizations holds the started sign-ins that nobody waits for yet,

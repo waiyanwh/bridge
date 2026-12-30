@@ -1,12 +1,14 @@
+import { ProtectionMark } from '@/components/protection/ProtectionMark'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Tooltip } from '@/components/ui/tooltip'
-import { useCluster } from '@/context/ClusterContext'
+import { useActiveContextInfo, useCluster } from '@/context/ClusterContext'
 import { describeContext } from '@/lib/format'
 import { DashboardCard } from './DashboardCard'
 
 /** Which cluster this is: a readable name, then the full identifiers to copy into a terminal. */
 export function ClusterFacts() {
     const { context, cluster, server } = useCluster()
+    const active = useActiveContextInfo()
     const label = describeContext(context ?? '', cluster)
     const facts = [
         { label: 'Context', copyName: 'context name', value: context ?? '' },
@@ -20,6 +22,7 @@ export function ClusterFacts() {
             <div className="px-4 py-3">
                 <p className="text-sm font-medium [overflow-wrap:anywhere]">{label.title || 'Unknown cluster'}</p>
                 {label.detail ? <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{label.detail}</p> : null}
+                <ProtectionMark info={active} className="mt-1 text-xs" />
             </div>
             {facts.length > 0 ? (
                 <dl className="divide-y border-t">

@@ -1,11 +1,13 @@
 import { Globe, Menu, Search } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
+import { ProtectionControl } from '@/components/protection/ProtectionControl'
 import { Button } from '@/components/ui/button'
 import { Kbd, MOD_KEY } from '@/components/ui/kbd'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { Tooltip } from '@/components/ui/tooltip'
-import { useCluster } from '@/context/ClusterContext'
+import { useActiveContextInfo, useCluster } from '@/context/ClusterContext'
 import { deriveConnectionState, useDashboardStats, type ConnectionState } from '@/hooks'
+import { describeContext } from '@/lib/format'
 import type { StatusTone } from '@/lib/status'
 import { matchRoute } from '@/routes'
 import { useUIStore } from '@/store'
@@ -93,7 +95,23 @@ export function TopBar() {
                 </span>
             </Button>
 
+            <ProtectionControl className="hidden rounded-full border bg-surface pl-3 pr-1 lg:flex" />
+
             <ConnectionStatus />
         </header>
+    )
+}
+
+/** Below the top bar where that has no room for it: which protected cluster this is, and whether it is unlocked. */
+export function ProtectionStrip() {
+    const active = useActiveContextInfo()
+    if (!active?.protected) return null
+    return (
+        <div className="flex shrink-0 items-center gap-2 border-b bg-surface py-1 pl-4 pr-2 sm:pl-5 lg:hidden">
+            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={active.name}>
+                {describeContext(active.name, active.cluster).title}
+            </span>
+            <ProtectionControl />
+        </div>
     )
 }

@@ -6,7 +6,6 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { DataTable, type Column } from '@/components/ui/data-table'
 import { InlineAlert } from '@/components/ui/state'
 import { StatusDot } from '@/components/ui/status-dot'
-import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import { useCluster } from '@/context/ClusterContext'
 import { useBridgeContextMappings, useBridgeSessions, useDeleteContextMapping } from '@/hooks'
@@ -14,6 +13,7 @@ import { describeContext, formatDateTime, type Noun } from '@/lib/format'
 import type { StatusTone } from '@/lib/status'
 import { ContextTarget } from './ContextTarget'
 import { mappingsOf, parseTime, sessionsOf } from './model'
+import { useReportMappingChange } from './useReportMappingChange'
 
 const MAPPING_NOUN: Noun = { one: 'mapping', other: 'mappings' }
 
@@ -96,6 +96,7 @@ function UpdatedCell({ mapping }: { mapping: BridgeContextMapping }) {
 function RemoveMapping({ mapping, withLabel = false }: { mapping: BridgeContextMapping; withLabel?: boolean }) {
     const [open, setOpen] = useState(false)
     const remove = useDeleteContextMapping()
+    const report = useReportMappingChange()
     const cluster = useCluster()
     const title = clusterLabel(mapping).title
 
@@ -106,8 +107,8 @@ function RemoveMapping({ mapping, withLabel = false }: { mapping: BridgeContextM
 
     const confirm = () => {
         remove.mutate(mapping.contextName, {
-            onSuccess: () => {
-                toast.success('Mapping removed', { description: `Bridge uses the kubeconfig credentials for ${title} from its next connection to it.` })
+            onSuccess: (result) => {
+                report({ contextName: mapping.contextName, clusterTitle: title }, result)
                 handleOpenChange(false)
             },
         })
@@ -136,14 +137,14 @@ function RemoveMapping({ mapping, withLabel = false }: { mapping: BridgeContextM
                     <div className="grid gap-3">
                         <p>
                             Bridge stops creating EKS tokens for this cluster with <span className="font-mono text-foreground [overflow-wrap:anywhere]">{mapping.roleName}</span>.
-                            From its next connection it runs the credential command in your kubeconfig instead.
+                            It runs the credential command in your kubeconfig instead.
                         </p>
                         <p>
                             If Bridge edited that command when the role was mapped, the edit is not undone and the command may no longer work.
                             A backup of the kubeconfig from before the edit is next to the file.
                         </p>
                         {mapping.contextName === cluster.context ? (
-                            <p>Bridge is connected to this cluster now and keeps using the role until you switch to another cluster and back, or restart Bridge.</p>
+                            <p>Bridge is connected to this cluster now and reconnects without the role right away. Open logs, shells and port forwards keep the credentials they started with.</p>
                         ) : null}
                     </div>
                 }

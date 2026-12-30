@@ -100,6 +100,12 @@ export function useCluster(): ClusterContextValue {
     return value
 }
 
+/** The connected context as the kubeconfig and Bridge describe it, or undefined while it is unknown. */
+export function useActiveContextInfo(): ContextInfo | undefined {
+    const value = useContext(ClusterContext)
+    return value?.contexts.find((entry) => entry.name === value.context)
+}
+
 /** Name of the connected Kubernetes context, or undefined while it is unknown. */
 export function useActiveContext(): string | undefined {
     return useContext(ClusterContext)?.context

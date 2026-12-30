@@ -11,7 +11,7 @@ import {
     grantRowLabel,
     grantSearchText,
 } from '@/components/access'
-import { Button } from '@/components/ui/button'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { DataTable } from '@/components/ui/data-table'
 import { PageHeader, RefreshButton } from '@/components/ui/page-header'
 import { useAccessUsers, useUrlDetailSelection } from '@/hooks'
@@ -46,10 +46,9 @@ export function TeamAccessPage() {
                         <RefreshButton onRefresh={() => query.refetch()} />
                         {/* The title is on a wrapper: a disabled button receives no pointer events. */}
                         <span className="inline-flex" title={listLoaded ? undefined : 'Available once the existing grants have loaded'}>
-                            <Button ref={headerButton} size="sm" onClick={startGranting} disabled={!listLoaded}>
-                                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <GuardedButton ref={headerButton} icon={Plus} size="sm" onClick={startGranting} disabled={!listLoaded}>
                                 Grant access
-                            </Button>
+                            </GuardedButton>
                         </span>
                     </>
                 }
@@ -72,10 +71,9 @@ export function TeamAccessPage() {
                     title: 'No access granted in this cluster',
                     description: 'Grant access to one namespace, then hand over the kubeconfig Bridge generates for it.',
                     action: (
-                        <Button size="sm" onClick={startGranting}>
-                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <GuardedButton icon={Plus} size="sm" onClick={startGranting}>
                             Grant access
-                        </Button>
+                        </GuardedButton>
                     ),
                 }}
             />

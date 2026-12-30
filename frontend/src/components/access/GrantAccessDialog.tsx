@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type FormEvent, type MutableRefObject } from 'react'
 import type { BridgeAccessUser } from '@/api'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { ClusterTarget } from '@/components/resource'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -353,7 +354,7 @@ function GrantForm({ grants, pending, onIssued, onCancel }: FormProps) {
 
             <DialogFooter>
                 <Button type="button" variant="outline" onClick={onCancel} disabled={create.isPending}>Cancel</Button>
-                <Button type="submit" loading={create.isPending}>Grant access</Button>
+                <GuardedButton type="submit" loading={create.isPending}>Grant access</GuardedButton>
             </DialogFooter>
         </form>
     )

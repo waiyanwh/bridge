@@ -112,7 +112,7 @@ func TestCleanupExpiredRemovesOnlyExpiredGrants(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset(objects...)
 
-	cleaned, err := CleanupExpired(context.Background(), clientset, now)
+	cleaned, err := CleanupExpired(context.Background(), clientset, now, always)
 	if err != nil {
 		t.Fatalf("CleanupExpired: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestCleanupExpiredRemovesOnlyExpiredGrants(t *testing.T) {
 	}
 
 	// A second pass has nothing left to do.
-	cleaned, err = CleanupExpired(context.Background(), clientset, now)
+	cleaned, err = CleanupExpired(context.Background(), clientset, now, always)
 	if err != nil || cleaned != 0 {
 		t.Fatalf("second pass: cleaned=%d err=%v, want 0 and nil", cleaned, err)
 	}
@@ -163,7 +163,7 @@ func TestCleanupExpiredLeavesUnmanagedObjectsWithDerivedNames(t *testing.T) {
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "dev-token", Namespace: "team-a"}},
 	)
 
-	cleaned, err := CleanupExpired(context.Background(), clientset, now)
+	cleaned, err := CleanupExpired(context.Background(), clientset, now, always)
 	if err != nil || cleaned != 1 {
 		t.Fatalf("cleaned=%d err=%v, want 1 and nil", cleaned, err)
 	}
@@ -191,7 +191,7 @@ func TestCleanupExpiredReportsFailures(t *testing.T) {
 		return false, nil, nil
 	})
 
-	cleaned, err := CleanupExpired(context.Background(), clientset, now)
+	cleaned, err := CleanupExpired(context.Background(), clientset, now, always)
 	if err == nil {
 		t.Fatal("CleanupExpired reported success although a deletion failed")
 	}
@@ -210,7 +210,7 @@ func TestCleanupExpiredReportsFailures(t *testing.T) {
 
 	// Once the deletion is possible, the next pass removes the rest.
 	refuse = false
-	cleaned, err = CleanupExpired(context.Background(), clientset, now)
+	cleaned, err = CleanupExpired(context.Background(), clientset, now, always)
 	if err != nil || cleaned != 1 {
 		t.Fatalf("next pass: cleaned=%d err=%v, want 1 and nil", cleaned, err)
 	}
@@ -225,7 +225,7 @@ func TestCleanupExpiredListError(t *testing.T) {
 		return true, nil, apierrors.NewUnauthorized("fake: token expired")
 	})
 
-	cleaned, err := CleanupExpired(context.Background(), clientset, now)
+	cleaned, err := CleanupExpired(context.Background(), clientset, now, always)
 	if !apierrors.IsUnauthorized(err) || cleaned != 0 {
 		t.Fatalf("cleaned=%d err=%v, want 0 and the Unauthorized error", cleaned, err)
 	}
@@ -240,7 +240,7 @@ func TestCleanupExpiredStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	cleaned, err := CleanupExpired(ctx, clientset, now)
+	cleaned, err := CleanupExpired(ctx, clientset, now, always)
 	if !errors.Is(err, context.Canceled) || cleaned != 0 {
 		t.Fatalf("cleaned=%d err=%v, want 0 and context.Canceled", cleaned, err)
 	}
@@ -251,7 +251,7 @@ func TestCleanupExpiredStopsWhenCancelled(t *testing.T) {
 
 // Stop used to close a channel, so calling it twice panicked.
 func TestStopIsIdempotentAndSafeBeforeStart(t *testing.T) {
-	j := New(nil, time.Hour)
+	j := New(nil, time.Hour, never)
 	j.Stop()
 	j.Stop()
 

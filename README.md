@@ -35,7 +35,7 @@ Bridge provides RBAC-scoped kubeconfig generation, built-in expiration cleanup, 
 - **Context Mapping** — Link Kubernetes contexts to AWS SSO roles
 - **Native EKS Tokens** — Bypasses `aws-iam-authenticator` entirely
 - **Isolated Credentials** — Stored in `~/.bridge/`, not `~/.aws/config`
-- **Smart Re-authentication** — Auto-triggers login when session expires
+- **Self-Renewing Sign-In** — Sign in once; Bridge renews it until your IAM Identity Center session ends
 
 ```
 ✅ [Auth] Bridge Identity used for context: prod-cluster -> 123456789/AdministratorAccess
@@ -146,6 +146,8 @@ Region: us-east-1
 ### 2. Complete Device Authorization
 
 Bridge displays a user code (e.g., `WDJM-QDJS`). Click to open AWS and authorize.
+
+The sign-in renews itself until your IAM Identity Center session ends; then Bridge asks you to sign in again. How long that session lasts is set by your organisation's Identity Center administrator, not by Bridge.
 
 ### 3. Sync Accounts
 
@@ -265,10 +267,38 @@ Listening on another address (`-host 0.0.0.0`) exposes all of this to the networ
 
 | Directory | Purpose |
 |-----------|---------|
-| `~/.bridge/tokens/` | SSO access tokens |
+| `~/.bridge/tokens/` | SSO access and refresh tokens, with the client registration that renews them |
 | `~/.bridge/sessions/` | SSO session metadata |
 | `~/.bridge/context-mappings.json` | Context → AWS role mappings |
 | `~/.bridge/desktop/window.json` | Desktop app window size and position |
+| `~/.bridge/context-protection.json` | Which contexts you protected or unprotected yourself |
+| `~/.bridge/mcp-audit.log` | One line per tool call an AI agent made through `bridge mcp` |
+
+### Protected contexts
+
+Bridge refuses every change to a protected cluster until you unlock it: scale, restart, YAML apply, access grants and the pod shell. Reading always works, and so do logs, port forwards and secret reveal.
+
+- A context is protected when its name contains `prod`, or `prd` as a whole word. Change that per context under **Settings → Protected contexts**.
+- A locked action opens an unlock dialog: type the cluster's name and pick 5, 15, 30 or 60 minutes. The context relocks by itself, or at once with **Lock now**. A restart relocks everything.
+- While a protected context is locked, Bridge's background cleanup of expired access grants skips it too.
+
+This guards against mistakes, not against someone who has access to your computer.
+
+### AI agents (MCP)
+
+`bridge mcp` runs a read-only [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout, so an AI agent can investigate your clusters with the same sign-ins Bridge uses. It opens no network port.
+
+```json
+{"mcpServers": {"bridge": {"command": "/path/to/bridge", "args": ["mcp", "--contexts", "staging,production"]}}}
+```
+
+With the desktop app, the command is the app's own executable, for example `/Applications/Bridge.app/Contents/MacOS/Bridge`.
+
+- **Read-only by construction.** There are 22 tools (pods, logs, events, workloads, services, nodes, config maps, Helm releases, YAML of an object and more) and none can change anything. Underneath, the server's cluster connection refuses every request that is not a read, and it never returns a Secret's values.
+- **Every call names its context.** The agent cannot switch the context your Bridge window is on. `--contexts` (or `BRIDGE_MCP_CONTEXTS`) limits it to the contexts you list; `list_contexts` tells it which ones are protected.
+- **Audit log.** Each call is recorded in `~/.bridge/mcp-audit.log` (tool, context, namespace, name, outcome), never its output.
+- **Environment.** The server uses the environment the agent starts it with. If your kubeconfig is not at the default path, or it needs a credential helper on your `PATH`, set `KUBECONFIG` and `PATH` in the agent's MCP configuration.
+- **What it can still see.** Logs, config map values and plain environment values are returned as they are. If secrets are stored there, the agent reads them.
 
 ---
 

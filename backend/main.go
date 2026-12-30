@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/waiyan/bridge/internal/api/middleware"
+	"github.com/waiyan/bridge/internal/mcp"
+	"github.com/waiyan/bridge/internal/protection"
 	"github.com/waiyan/bridge/internal/server"
 )
 
@@ -30,6 +32,13 @@ const (
 )
 
 func main() {
+	// `bridge mcp` is another program: a server for an AI agent on stdin and
+	// stdout. It starts neither the HTTP server nor anything that belongs to it.
+	if len(os.Args) > 1 && os.Args[1] == mcp.CommandName {
+		command := mcp.Command{Program: "bridge", Version: Version, Protected: protectedContexts()}
+		os.Exit(command.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	if err := run(); err != nil {
 		log.Printf("ERROR: %v", err)
 		os.Exit(1)
@@ -172,4 +181,13 @@ func splitList(value string) []string {
 		}
 	}
 	return items
+}
+
+// protectedContexts tells the MCP server which contexts are protected, so that
+// list_contexts can say so to the agent. The server is read-only either way;
+// the flag only tells the agent where to be careful. It reads the user's
+// setting on every call, so a change in the app shows without a restart.
+func protectedContexts() func(contextName string) bool {
+	store := protection.NewStore()
+	return func(contextName string) bool { return store.State(contextName).Protected }
 }

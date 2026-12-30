@@ -126,7 +126,7 @@ export interface SessionStatus {
     state: 'signed-in' | 'expiring' | 'expired' | 'signed-out'
     tone: StatusTone
     label: string
-    /** When the sign-in ends or ended, as words and as a date. Empty when Bridge does not know. */
+    /** When the sign-in ends or ended, as words and as a date, or that it renews itself. Empty when Bridge does not know. */
     detail: string
 }
 
@@ -136,8 +136,17 @@ export interface SessionStatus {
  *
  * `checkedAt` is when Bridge answered. A sign-in that was good then and has run out since is
  * expired; an expiry that had already passed then is left over from before a newer sign-in.
+ *
+ * A renewable sign-in has no known end, so its `tokenExpiry` is not shown: neither as a countdown
+ * nor, once the session has ended, as the time it ended.
  */
 export function describeSession(session: BridgeSession, now: number, checkedAt: number): SessionStatus {
+    if (session.isLoggedIn && session.renewable) {
+        return { state: 'signed-in', tone: 'success', label: 'Signed in', detail: 'Renews automatically' }
+    }
+    if (!session.isLoggedIn && session.sessionEnded) {
+        return { state: 'expired', tone: 'danger', label: 'Sign-in expired', detail: 'The IAM Identity Center session ended' }
+    }
     const expiry = parseTime(session.tokenExpiry)
     const at = formatDateTime(session.tokenExpiry)
     const ranOutSince = expiry !== null && expiry > checkedAt && expiry <= now
@@ -152,6 +161,12 @@ export function describeSession(session: BridgeSession, now: number, checkedAt: 
         return { state: 'expired', tone: 'danger', label: 'Sign-in expired', detail: `Ended ${formatSpan(now - expiry)} ago (${at})` }
     }
     return { state: 'signed-out', tone: 'neutral', label: 'Not signed in', detail: '' }
+}
+
+/** For a sign-in that still works but was made before Bridge could renew them: how to get one that renews itself. */
+export function renewalHint(session: BridgeSession, status: SessionStatus): string {
+    const signedIn = status.state === 'signed-in' || status.state === 'expiring'
+    return signedIn && !session.renewable ? 'Sign in once more and Bridge renews this sign-in by itself from then on.' : ''
 }
 
 /** The clusters of some mappings as one phrase: "production, staging and 12 more". */

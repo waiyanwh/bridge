@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
+	"k8s.io/client-go/transport"
 )
 
 const (
@@ -124,7 +125,11 @@ type ClientManager struct {
 	generateToken tokenGenerator
 	now           func() time.Time
 
-	// switchMu serializes explicit context switches. It is held while the new
+	// wrapTransport, when set, wraps the transport of every connection the
+	// manager builds. See ContextPool.
+	wrapTransport transport.WrapperFunc
+
+	// switchMu serializes explicit context switches and reloads. It is held while the new
 	// connection is built, which may involve network calls; mu is not.
 	switchMu sync.Mutex
 
@@ -326,7 +331,7 @@ func (cm *ClientManager) build(ctx context.Context, contextName string) (*client
 			token, expiry, tokenErr := cm.generateToken(ctx, mapping, clusterName)
 			if tokenErr != nil {
 				log.Printf("[Auth] Bridge SSO error for '%s': %v", contextName, tokenErr)
-				return nil, nil, fmt.Errorf("Bridge SSO Error: Failed to generate token for '%s'. Please check your session expiry. Error: %w", contextName, tokenErr)
+				return nil, nil, fmt.Errorf("Bridge SSO Error: Failed to generate token for '%s'.%s Error: %w", contextName, sessionHint(tokenErr, " Please check your session expiry."), tokenErr)
 			}
 			log.Printf("[Auth] Native EKS token generated (expires: %s)", expiry.Format(time.RFC3339))
 
@@ -345,6 +350,10 @@ func (cm *ClientManager) build(ctx context.Context, contextName string) (*client
 		log.Printf("[Auth] No Bridge identity for '%s'. Using standard kubeconfig auth.", contextName)
 	}
 
+	if cm.wrapTransport != nil {
+		config.Wrap(cm.wrapTransport)
+	}
+
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create clientset for context '%s': %w", contextName, err)
@@ -353,6 +362,15 @@ func (cm *ClientManager) build(ctx context.Context, contextName string) (*client
 	state.config = config
 	state.clientset = clientset
 	return state, &rawConfig, nil
+}
+
+// sessionHint returns hint, which suggests that the AWS session ended, unless
+// err says that the session is fine and could only not be renewed just now.
+func sessionHint(err error, hint string) string {
+	if errors.Is(err, aws.ErrRenewalFailed) {
+		return ""
+	}
+	return hint
 }
 
 // nativeEKSTokenGenerator generates EKS bearer tokens with the AWS SDK, using
@@ -367,7 +385,7 @@ func nativeEKSTokenGenerator(ssoClient *aws.SSOClient) tokenGenerator {
 		// Get role credentials from SSO
 		creds, _, err := ssoClient.GenerateProfileCredentials(ctx, mapping.SessionName, mapping.AccountId, mapping.RoleName)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("SSO credentials error (session may be expired): %w", err)
+			return "", time.Time{}, fmt.Errorf("SSO credentials error%s: %w", sessionHint(err, " (session may be expired)"), err)
 		}
 
 		// Generate native EKS token
@@ -610,6 +628,9 @@ func (cm *ClientManager) connectOnce() (*clientState, error) {
 
 	next, rawConfig, err := cm.build(ctx, target)
 	if err != nil {
+		if current := cm.replacementOf(nil); current != nil {
+			return current, nil
+		}
 		return nil, &notReadyError{message: "kubernetes client not initialized (please check SSO status)", cause: err}
 	}
 
@@ -674,9 +695,12 @@ func (cm *ClientManager) refreshOnce(state *clientState) (*clientState, error) {
 
 	token, expiry, err := cm.generateToken(ctx, state.mapping, state.clusterName)
 	if err != nil {
+		if current := cm.replacementOf(state); current != nil {
+			return current, nil
+		}
 		log.Printf("[Auth] Token refresh failed for '%s': %v", state.contextName, err)
 		return nil, &notReadyError{
-			message: fmt.Sprintf("Bridge SSO Error: Failed to refresh the EKS token for '%s'. Your AWS SSO session may have expired; sign in again. Error", state.contextName),
+			message: fmt.Sprintf("Bridge SSO Error: Failed to refresh the EKS token for '%s'.%s Error", state.contextName, sessionHint(err, " Your AWS SSO session may have expired; sign in again.")),
 			cause:   err,
 		}
 	}
@@ -714,6 +738,20 @@ func (cm *ClientManager) refreshOnce(state *clientState) (*clientState, error) {
 	cm.state = next
 	log.Printf("[Auth] Token refreshed for '%s' (expires: %s)", next.contextName, expiry.Format(time.RFC3339))
 	return next, nil
+}
+
+// replacementOf returns the connection that a switch or reload committed in
+// place of state, or nil when state is still the committed one. An attempt that
+// failed for state's identity says nothing about its replacement, so callers
+// that waited for it get the replacement; activeState refuses it when it
+// belongs to another context.
+func (cm *ClientManager) replacementOf(state *clientState) *clientState {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	if cm.state == state {
+		return nil
+	}
+	return cm.state
 }
 
 // GetCurrentContext returns the name of the current context
@@ -761,6 +799,54 @@ func (cm *ClientManager) SwitchContext(ctx context.Context, contextName string) 
 	cm.switchMu.Lock()
 	defer cm.switchMu.Unlock()
 
+	if err := cm.replaceConnection(ctx, contextName); err != nil {
+		return err
+	}
+	log.Printf("[ClientManager] Switched to context: %s", contextName)
+	return nil
+}
+
+// ReloadActiveContext rebuilds the connection to contextName if that is the
+// active context, so that a changed AWS mapping or kubeconfig entry applies
+// at once. reloaded is false, without an error, when another context is active:
+// that one has nothing to reload, and contextName is read afresh when it is
+// switched to.
+//
+// It is transactional like SwitchContext: when the new connection cannot be
+// built, the previous one stays in use and the error says why. Building it
+// generates the EKS token but does not contact the cluster, so whether the
+// cluster accepts the new identity shows on the first request.
+//
+// Only the identity changes, not the cluster. The context-change callback is
+// therefore not invoked (unless the kubeconfig now names another API server):
+// open log and exec streams keep running with the credentials they started
+// with, as port forwards always do, and requests pinned to the context with
+// WithExpectedContext stay valid. The previous token goes with the previous
+// connection, which is the only place it is cached, and a renewal of it that is
+// still running is discarded.
+func (cm *ClientManager) ReloadActiveContext(ctx context.Context, contextName string) (reloaded bool, err error) {
+	if contextName == "" {
+		return false, fmt.Errorf("context name is required")
+	}
+
+	// Checked under switchMu: a switch cannot commit between the check and the
+	// reload, which would move the user back to the context they just left.
+	cm.switchMu.Lock()
+	defer cm.switchMu.Unlock()
+
+	if cm.GetCurrentContext() != contextName {
+		return false, nil
+	}
+	if err := cm.replaceConnection(ctx, contextName); err != nil {
+		return false, err
+	}
+	log.Printf("[ClientManager] Reconnected to context: %s", contextName)
+	return true, nil
+}
+
+// replaceConnection builds a connection to contextName and commits it as the
+// active one, or changes nothing when that fails. The caller holds switchMu.
+func (cm *ClientManager) replaceConnection(ctx context.Context, contextName string) error {
 	ctx, cancel := context.WithTimeout(ctx, credentialTimeout)
 	defer cancel()
 
@@ -787,8 +873,6 @@ func (cm *ClientManager) SwitchContext(ctx context.Context, contextName string) 
 	if changed && notify != nil {
 		notify()
 	}
-
-	log.Printf("[ClientManager] Switched to context: %s", contextName)
 	return nil
 }
 

@@ -64,6 +64,7 @@ export function errorMessage(error: unknown, fallback = 'Something went wrong.')
 let activeContext: string | undefined
 let scopedContext: string | undefined
 let mismatchHandler: ((currentContext: string | undefined) => void) | undefined
+let protectedHandler: ((contextName: string | undefined) => void) | undefined
 
 /**
  * Records the context the backend last reported as active. Used for requests that are
@@ -100,7 +101,14 @@ export function onContextMismatch(handler: ((currentContext: string | undefined)
     mismatchHandler = handler
 }
 
+/** Called when the backend refuses a change because its context is protected and not unlocked. */
+export function onContextProtected(handler: ((contextName: string | undefined) => void) | undefined): void {
+    protectedHandler = handler
+}
+
 export const CONTEXT_MISMATCH = 'CONTEXT_MISMATCH'
+/** The change was refused: the context is protected and not unlocked. */
+export const CONTEXT_PROTECTED = 'CONTEXT_PROTECTED'
 /** The cluster rejected the credentials Bridge sent. */
 export const CLUSTER_UNAUTHORIZED = 'CLUSTER_UNAUTHORIZED'
 /** Bridge has no usable connection to the cluster, typically because the AWS sign-in ran out. */
@@ -215,6 +223,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
                 parsed,
             )
         }
+        if (response.status === 403 && code === CONTEXT_PROTECTED) protectedHandler?.(field(parsed, 'contextName'))
         throw new ApiError(failureMessage(status, parsed, fallback), response.status, code, parsed)
     }
 

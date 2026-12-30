@@ -7,6 +7,7 @@ import (
 	"github.com/waiyan/bridge/internal/api/handlers"
 	"github.com/waiyan/bridge/internal/api/middleware"
 	"github.com/waiyan/bridge/internal/k8s"
+	"github.com/waiyan/bridge/internal/protection"
 	"github.com/waiyan/bridge/internal/streams"
 	"github.com/waiyan/bridge/internal/tunnel"
 )
@@ -50,6 +51,11 @@ type Options struct {
 	// registry is used when nil.
 	Streams *streams.Registry
 
+	// Protection knows the protected contexts. The routes only report and
+	// change it; middleware.ProtectionGuard enforces it. One that uses
+	// Bridge's own directory is created when nil.
+	Protection *protection.Store
+
 	// CheckOrigin decides whether a WebSocket handshake's Origin is
 	// acceptable. When nil only same-origin handshakes are accepted.
 	CheckOrigin func(r *http.Request) bool
@@ -59,6 +65,10 @@ type Options struct {
 }
 
 // SetupRoutes configures all API routes
+//
+// A route that can change the cluster needs nothing special to be refused in a
+// protected context, see ChangesCluster; one that cannot, and is not a GET,
+// has to be listed there.
 func SetupRoutes(router *gin.Engine, opts Options) {
 	k8sService := opts.K8sService
 
@@ -67,6 +77,11 @@ func SetupRoutes(router *gin.Engine, opts Options) {
 		registry = streams.NewRegistry()
 	}
 	streamOptions := handlers.StreamOptions{Registry: registry, CheckOrigin: opts.CheckOrigin}
+
+	protections := opts.Protection
+	if protections == nil {
+		protections = protection.NewStore()
+	}
 
 	// Create handlers
 	podHandler := handlers.NewPodHandler(k8sService)
@@ -82,7 +97,7 @@ func SetupRoutes(router *gin.Engine, opts Options) {
 	clusterHandler := handlers.NewClusterHandler(k8sService)
 	helmHandler := handlers.NewHelmHandler(k8sService.GetManager())
 	accessHandler := handlers.NewAccessHandler(k8sService)
-	contextHandler := handlers.NewContextHandler(k8sService)
+	contextHandler := handlers.NewContextHandler(k8sService, protections)
 	topologyHandler := handlers.NewTopologyHandler(k8sService)
 	workloadActionsHandler := handlers.NewWorkloadActionsHandler(k8sService)
 	dashboardHandler := handlers.NewDashboardHandler(k8sService)
@@ -119,6 +134,10 @@ func SetupRoutes(router *gin.Engine, opts Options) {
 		v1.GET("/contexts", contextHandler.ListContexts)
 		v1.GET("/contexts/current", contextHandler.GetCurrentContext)
 		v1.POST("/contexts/switch", contextHandler.SwitchContext)
+		v1.POST("/contexts/reload", contextHandler.ReloadContext)
+		v1.POST("/contexts/unlock", contextHandler.UnlockContext)
+		v1.POST("/contexts/lock", contextHandler.LockContext)
+		v1.PUT("/contexts/protection", contextHandler.SetContextProtection)
 
 		// Namespace endpoints
 		v1.GET("/namespaces", namespaceHandler.ListNamespaces)

@@ -34,7 +34,8 @@
  *   expired       not in the original brief: Bridge itself has no usable connection any more (the AWS SSO
  *                 session ran out). Every route that needs the cluster answers 503 CLIENT_NOT_READY, for
  *                 any method. Contexts, tunnels, /system and AWS SSO keep working, as they do in the real
- *                 backend, so the sign-in-again flow can be exercised
+ *                 backend, so the sign-in-again flow can be exercised: the session that renews itself
+ *                 is reported as ended until it is signed in to again
  *   empty         every list endpoint returns zero items
  *   flaky         every third /api/v1 request answers 503 with an empty body
  *   desktop       not in the original brief: Bridge pretends to run inside its desktop shell.
@@ -49,6 +50,9 @@
  *                 The other routes answer as usual
  *   no-metrics    the cluster has no metrics API: nodes and the overview come without usage
  *                 (without it only the NotReady node has none)
+ *   protection-damaged  Bridge cannot make sense of its list of protected contexts: every context is
+ *                 protected, GET /contexts says why in protectionError, and PUT /contexts/protection
+ *                 answers 500 PROTECTION_NOT_SAVED
  *   With unauthorized or expired a WebSocket still opens; the error then arrives in-band and the
  *   stream is closed, as in the backend.
  *
@@ -69,6 +73,14 @@
  *   GET /contexts/current, POST /contexts/switch, GET /tunnels, GET and DELETE /tunnels/:id.
  *   Switch with POST /api/v1/contexts/switch {"contextName":"staging-eks"}; open WebSockets are
  *   then closed with code 4001 "context switched". All four contexts serve the same fixtures.
+ *
+ * Protected contexts (middleware.ProtectionGuard, internal/protection)
+ *   A context with "prod" in its name, or "prd" as a whole word, is protected; the context the mock starts
+ *   with is one. Until it is unlocked, every request that can change the cluster, and GET /exec, is
+ *   refused with 403 {"error":"CONTEXT_PROTECTED","message":"...","contextName":"<context>"}.
+ *     POST /api/v1/contexts/unlock      {"contextName":"...","minutes":15}      1 to 60 minutes
+ *     POST /api/v1/contexts/lock        {"contextName":"..."}
+ *     PUT  /api/v1/contexts/protection  {"contextName":"...","protected":true}  or false, or null for the rule
  *
  * WebSockets (hand-written RFC 6455, sections 10 and 11)
  *   /api/v1/pods/:namespace/:name/logs   ~30 old lines, then one line every 400 ms (200 lines/s when the
@@ -106,7 +118,7 @@ const HOST = process.env.HOST || '127.0.0.1'
 const QUIET = process.env.MOCK_QUIET === '1'
 const API = '/api/v1'
 const SLOW_MS = 1800
-const SCENARIOS = ['normal', 'slow', 'error', 'unauthorized', 'expired', 'empty', 'flaky', 'desktop', 'restricted', 'no-metrics']
+const SCENARIOS = ['normal', 'slow', 'error', 'unauthorized', 'expired', 'empty', 'flaky', 'desktop', 'restricted', 'no-metrics', 'protection-damaged']
 
 const MIN = 60
 const HOUR = 3600
@@ -1736,6 +1748,8 @@ const state = {
     yamlEdits: new Map(), // YAML saved through PUT /yaml, keyed by resource
     resourceVersions: new Map(), // the resourceVersion after the last PUT /yaml, keyed by resource
     tunnelSequence: 0,
+    protectionOverrides: new Map(), // the user's decision per context: true or false
+    unlockedUntil: new Map(), // when the unlock of a context ends, in epoch milliseconds
 }
 const currentContext = () => CONTEXTS.find((c) => c.name === state.currentContext)
 
@@ -1799,11 +1813,12 @@ const SSO_ACCOUNTS = [
 ]
 /**
  * tokenExpiry is what the session recorded at its last sync (null: never synced). Whether a session
- * is signed in right now is decided by SSO_TOKENS, as in the backend, so the two can disagree.
+ * is signed in right now is decided by SSO_TOKENS and SSO_RENEWABLE, as in the backend, so the two can disagree.
  */
 const SSO_SESSIONS = [
-    { name: 'example-corp', startUrl: SSO_START_URL, region: 'ap-southeast-1', tokenExpiry: at(-7 * HOUR), lastSynced: at(2 * HOUR), accounts: SSO_ACCOUNTS },
+    { name: 'example-corp', startUrl: SSO_START_URL, region: 'ap-southeast-1', tokenExpiry: at(HOUR), lastSynced: at(2 * HOUR), accounts: SSO_ACCOUNTS }, // renewable: signed in although this access token is over
     { name: 'example-labs', startUrl: 'https://example-labs.awsapps.example.org/start', region: 'us-east-1', tokenExpiry: at(3 * DAY), lastSynced: at(12 * DAY), accounts: SSO_ACCOUNTS.slice(2, 3) }, // token expired
+    { name: 'example-partners', startUrl: 'https://example-partners.awsapps.example.net/start', region: 'us-east-1', tokenExpiry: at(-43 * 60), lastSynced: at(17 * 60), accounts: SSO_ACCOUNTS.slice(1, 2) }, // signed in before Bridge could renew sign-ins
     { name: 'newly-acquired-subsidiary-identity-centre', startUrl: 'https://subsidiary.awsapps.example.com/start', region: 'eu-west-1', tokenExpiry: null, lastSynced: null, accounts: [] },
 ]
 /**
@@ -1819,7 +1834,17 @@ const SSO_FAILING_ACCOUNTS = {
 }
 /** Cached SSO tokens by start URL: the expiry time of each. */
 const SSO_TOKENS = new Map(SSO_SESSIONS.filter((s) => s.tokenExpiry).map((s) => [s.startUrl, s.tokenExpiry]))
-const ssoLoggedIn = (startUrl) => (SSO_TOKENS.get(startUrl)?.getTime() ?? 0) > Date.now()
+/** Start URLs whose sign-in Bridge renews by itself. A sign-in through the mock adds its own. */
+const SSO_RENEWABLE = new Set([SSO_START_URL])
+/** Start URLs signed in to while the mock runs. */
+const SSO_SIGNED_IN_HERE = new Set()
+/**
+ * In the `expired` scenario the IAM Identity Center session behind a renewable sign-in has ended, until the
+ * user signs in again. `ctx` may be left out where the scenario does not matter.
+ */
+const ssoSessionEnded = (startUrl, ctx) => Boolean(ctx?.expired) && SSO_RENEWABLE.has(startUrl) && !SSO_SIGNED_IN_HERE.has(startUrl)
+const ssoRenewable = (startUrl, ctx) => SSO_RENEWABLE.has(startUrl) && !ssoSessionEnded(startUrl, ctx)
+const ssoLoggedIn = (startUrl, ctx) => !ssoSessionEnded(startUrl, ctx) && (ssoRenewable(startUrl, ctx) || (SSO_TOKENS.get(startUrl)?.getTime() ?? 0) > Date.now())
 
 /**
  * Context-to-role mappings as Bridge stores them: the start URL and region are copied from the session
@@ -2088,12 +2113,52 @@ function saveFile(ctx) {
     return { saved: true, path: `/home/mock/Downloads/${base}` }
 }
 
+// ── Protected contexts (internal/protection, handlers/context_protection.go) ─
+const PROTECTION_DAMAGED = 'the list of protected contexts is damaged: /home/mock/.bridge/context-protection.json'
+const protectedByDefault = (name) => /prod|(^|[^\p{L}\p{N}])prd([^\p{L}\p{N}]|$)/iu.test(name)
+/** The protection of a context as the API reports it. */
+function protectionInfo(name, damaged) {
+    const decision = damaged ? undefined : state.protectionOverrides.get(name)
+    if (!(decision ?? (damaged || protectedByDefault(name)))) return { protected: false, protectedBy: null }
+    const until = state.unlockedUntil.get(name) ?? 0
+    return { protected: true, protectedBy: decision ? 'user' : 'default', ...(until > Date.now() ? { unlockedUntil: rfc3339(new Date(until)) } : {}) }
+}
+const requireContext = (name) => {
+    if (!CONTEXTS.some((c) => c.name === name)) fail(404, 'CONTEXT_NOT_FOUND', `The kubeconfig has no context called ${JSON.stringify(name)}.`)
+}
+function unlockContext(ctx) {
+    const { contextName, minutes: requested } = bind(ctx, 'UnlockContextRequest', [['contextName', 'ContextName']])
+    const minutes = requested ?? 15
+    if (!Number.isInteger(minutes)) fail(400, 'INVALID_REQUEST', `json: cannot unmarshal ${typeof minutes} into Go struct field UnlockContextRequest.minutes of type int`)
+    if (minutes < 1 || minutes > 60) fail(400, 'INVALID_DURATION', 'minutes must be a whole number from 1 to 60.')
+    requireContext(contextName)
+    if (!protectionInfo(contextName, ctx.protectionDamaged).protected) fail(409, 'CONTEXT_NOT_PROTECTED', `${JSON.stringify(contextName)} is not protected, so there is nothing to unlock.`)
+    state.unlockedUntil.set(contextName, Date.now() + minutes * MIN * 1000)
+    return { contextName, ...protectionInfo(contextName, ctx.protectionDamaged) }
+}
+function lockContext(ctx) {
+    const { contextName } = bind(ctx, 'SwitchContextRequest', [['contextName', 'ContextName']])
+    state.unlockedUntil.delete(contextName)
+    return { contextName, ...protectionInfo(contextName, ctx.protectionDamaged) }
+}
+function setContextProtection(ctx) {
+    const { contextName, protected: decision } = bind(ctx, 'SetContextProtectionRequest', [['contextName', 'ContextName']])
+    if (decision !== null && typeof decision !== 'boolean') fail(400, 'INVALID_REQUEST', 'protected must be true, false, or null for the default rule.')
+    requireContext(contextName)
+    if (ctx.protectionDamaged) fail(500, 'PROTECTION_NOT_SAVED', `The change was not saved: ${PROTECTION_DAMAGED}. Correct the file or delete it, then try again.`)
+    if (decision === null) state.protectionOverrides.delete(contextName)
+    else state.protectionOverrides.set(contextName, decision)
+    state.unlockedUntil.delete(contextName) // a new decision ends an unlock
+    return { contextName, ...protectionInfo(contextName, false) }
+}
+
 // ── Contexts and namespaces ──────────────────────────────────────────────────
 function listContexts(ctx) {
     const current = currentContext()
     // ClientManager.ListContexts sorts by name
-    const contexts = [...listed(ctx, CONTEXTS)].sort(byName).map((c) => ({ name: c.name, cluster: c.cluster, user: c.user, namespace: c.namespace, isCurrent: c.name === current.name }))
-    return { contexts, currentContext: current.name, currentCluster: current.cluster, currentServer: current.server, count: contexts.length }
+    const contexts = [...listed(ctx, CONTEXTS)].sort(byName).map((c) => ({ name: c.name, cluster: c.cluster, user: c.user, namespace: c.namespace, isCurrent: c.name === current.name, ...protectionInfo(c.name, ctx.protectionDamaged) }))
+    const problem = ctx.protectionDamaged ? { protectionError: `Every context is treated as protected: ${PROTECTION_DAMAGED}. Correct the file or delete it.` } : {}
+    return { contexts, currentContext: current.name, currentCluster: current.cluster, currentServer: current.server, count: contexts.length, ...problem }
 }
 function getCurrentContext() {
     const current = currentContext()
@@ -2109,6 +2174,13 @@ function switchContext(ctx) {
     // (close code 4001). Selecting the context that is already active is not a change. Tunnels stay.
     if (changed) for (const connection of [...openConnections]) connection.finish(WS_CLOSE_CONTEXT_SWITCHED, WS_REASON_CONTEXT_SWITCHED)
     return { message: 'Successfully switched context', currentContext: target.name, currentCluster: target.cluster, currentServer: target.server }
+}
+/** handlers/context.go, ReloadContext: reconnects to the active context, and never changes which one is active. */
+function reloadContext(ctx) {
+    const { contextName } = bind(ctx, 'SwitchContextRequest', [['contextName', 'ContextName']])
+    const result = reconnect(contextName, ctx)
+    if (result.connection === 'failed') fail(400, 'RECONNECT_FAILED', result.reconnectError)
+    return result
 }
 function listNamespaces(ctx) {
     const namespaces = listed(ctx, NAMESPACES)
@@ -3146,19 +3218,24 @@ async function completeDeviceAuth(ctx) {
     PENDING_SIGN_INS.delete(authorizationId) // an ID works once
     await sleep(1500) // the backend blocks here, polling until the user approves in the browser (up to five minutes)
     if (ctx.disconnected()) fail(401, 'TOKEN_CREATION_FAILED', 'context canceled') // a cancelled sign-in stores no token
-    const expiresAt = new Date(Date.now() + 8 * HOUR * 1000)
+    const expiresAt = new Date(Date.now() + HOUR * 1000)
     SSO_TOKENS.set(startUrl, expiresAt)
+    SSO_RENEWABLE.add(startUrl)
+    SSO_SIGNED_IN_HERE.add(startUrl)
     return { success: true, message: 'Successfully authenticated', expiresAt: jsonTime(expiresAt) }
 }
 function checkAuthStatus(ctx) {
     const startUrl = ctx.query('startUrl')
     if (startUrl === '') fail(400, 'INVALID_REQUEST', 'startUrl is required')
     const expiry = SSO_TOKENS.get(startUrl)
-    return { isLoggedIn: ssoLoggedIn(startUrl), tokenExpiry: expiry ? jsonTime(expiry) : ZERO_TIME }
+    return { isLoggedIn: ssoLoggedIn(startUrl, ctx), tokenExpiry: expiry ? jsonTime(expiry) : ZERO_TIME, renewable: ssoRenewable(startUrl, ctx) }
 }
 function listSsoSessions(ctx) {
     const sessions = listed(ctx, ssoSessionsInOrder()).map((s) => ({
-        name: s.name, startUrl: s.startUrl, region: s.region, isLoggedIn: ssoLoggedIn(s.startUrl),
+        name: s.name, startUrl: s.startUrl, region: s.region, isLoggedIn: ssoLoggedIn(s.startUrl, ctx),
+        // omitempty: both are left out when they are false
+        ...(ssoRenewable(s.startUrl, ctx) ? { renewable: true } : {}),
+        ...(ssoSessionEnded(s.startUrl, ctx) ? { sessionEnded: true } : {}),
         ...(s.tokenExpiry ? { tokenExpiry: jsonTime(s.tokenExpiry) } : {}),
         ...(s.lastSynced ? { lastSynced: jsonTime(s.lastSynced) } : {}),
         // omitempty: a session without accounts has no "accounts" key at all
@@ -3167,8 +3244,10 @@ function listSsoSessions(ctx) {
     return { sessions: nullIfEmpty(sessions), count: sessions.length } // null, not [], when there are none
 }
 /** Records a sync: the session takes the token's expiry and, the first time, discovers up to two accounts. */
-function syncSsoSession(session) {
-    if (!ssoLoggedIn(session.startUrl)) fail(401, 'SSO_LOGIN_REQUIRED', loginRequiredMessage(session.startUrl))
+function syncSsoSession(ctx, session) {
+    if (!ssoLoggedIn(session.startUrl, ctx)) fail(401, 'SSO_LOGIN_REQUIRED', loginRequiredMessage(session.startUrl))
+    // As in the backend, the call renews an access token that is over.
+    if (SSO_TOKENS.get(session.startUrl).getTime() <= Date.now()) SSO_TOKENS.set(session.startUrl, new Date(Date.now() + HOUR * 1000))
     session.tokenExpiry = SSO_TOKENS.get(session.startUrl)
     session.lastSynced = new Date()
     const failedAccounts = (SSO_FAILING_ACCOUNTS[session.startUrl] ?? [])
@@ -3181,7 +3260,7 @@ function addSsoSession(ctx) {
     const existing = findSsoSession(sessionName)
     // Checked before anything is stored: a session that cannot be synced is not added.
     const session = { accounts: [], tokenExpiry: null, lastSynced: null, ...existing, name: sessionName, startUrl, region }
-    const { accountsCount, failedAccounts } = syncSsoSession(session)
+    const { accountsCount, failedAccounts } = syncSsoSession(ctx, session)
     if (existing) SSO_SESSIONS.splice(SSO_SESSIONS.indexOf(existing), 1, session)
     else SSO_SESSIONS.push(session)
     return { success: true, message: `Session '${sessionName}' added with ${accountsCount} accounts`, accountsCount, failedAccounts }
@@ -3190,7 +3269,7 @@ function syncSsoSessionByName(ctx) {
     const { name } = ctx.params
     const session = findSsoSession(name)
     if (!session) fail(404, 'SESSION_NOT_FOUND', `Session '${name}' not found`)
-    const { accountsCount, failedAccounts } = syncSsoSession(session)
+    const { accountsCount, failedAccounts } = syncSsoSession(ctx, session)
     session.name = name // the session is stored again under the name in the URL
     return { success: true, message: `Session '${name}' synced with ${accountsCount} accounts`, accountsCount, failedAccounts }
 }
@@ -3210,6 +3289,21 @@ function listSsoContextMappings(ctx) {
     }))
     return { mappings: nullIfEmpty(mappings), count: mappings.length } // null, not [], when there are none
 }
+/**
+ * The connection fields of a changed mapping (handlers/context.go, ConnectionResult). Only the active context
+ * is reconnected, which fails when the session of its mapping is gone or not signed in.
+ */
+function reconnect(contextName, ctx) {
+    if (contextName !== state.currentContext) return { connection: 'unchanged' }
+    const mapping = SSO_CONTEXT_MAPPINGS.find((m) => m.contextName === contextName)
+    const session = mapping && findSsoSession(mapping.sessionName)
+    if (!mapping || (session && ssoLoggedIn(session.startUrl, ctx))) return { connection: 'reconnected' }
+    const reason = session ? loginRequiredMessage(session.startUrl) : `session not found: ${noSuchFile('open', `${BRIDGE_HOME}/sessions/${sessionFileName(mapping.sessionName)}`)}`
+    return {
+        connection: 'failed',
+        reconnectError: `Bridge SSO Error: Failed to generate token for '${contextName}'. Please check your session expiry. Error: SSO credentials error (session may be expired): ${reason}`,
+    }
+}
 function mapSsoContext(ctx) {
     const { contextName, sessionName, accountId, roleName } = bind(ctx, 'MapContextRequest', [['contextName', 'ContextName'], ['sessionName', 'SessionName'], ['accountId', 'AccountId'], ['roleName', 'RoleName']])
     const session = findSsoSession(sessionName)
@@ -3220,16 +3314,17 @@ function mapSsoContext(ctx) {
     else SSO_CONTEXT_MAPPINGS.push(mapping)
     // The backend stores the mapping first and edits the kubeconfig second, so these failures leave the mapping in place.
     const target = CONTEXTS.find((c) => c.name === contextName)
-    if (!target) fail(500, 'KUBECONFIG_UPDATE_FAILED', `context '${contextName}' not found`)
-    if (!target.exec) fail(500, 'KUBECONFIG_UPDATE_FAILED', `user '${target.user}' does not have exec config`)
-    return { success: true, message: `Context '${contextName}' mapped to ${accountId}/${roleName}` }
+    const connection = reconnect(contextName, ctx)
+    const problem = !target ? `context '${contextName}' not found` : !target.exec ? `user '${target.user}' does not have exec config` : ''
+    if (problem) return new Reply(500, { error: 'KUBECONFIG_UPDATE_FAILED', message: problem, ...connection })
+    return { success: true, message: `Context '${contextName}' mapped to ${accountId}/${roleName}`, ...connection }
 }
 function deleteSsoContextMapping(ctx) {
     const { contextName } = ctx.params
     if (contextName === '') fail(400, 'INVALID_REQUEST', 'Context name is required')
     const existing = SSO_CONTEXT_MAPPINGS.findIndex((m) => m.contextName === contextName)
     if (existing >= 0) SSO_CONTEXT_MAPPINGS.splice(existing, 1)
-    return { success: true, message: `Mapping for context '${contextName}' deleted` }
+    return { success: true, message: `Mapping for context '${contextName}' deleted`, ...reconnect(contextName, ctx) }
 }
 
 // ── Tunnels ──────────────────────────────────────────────────────────────────
@@ -3844,6 +3939,10 @@ const ROUTES = [
     ['GET', '/contexts', listContexts, 'none'],
     ['GET', '/contexts/current', getCurrentContext, 'none'],
     ['POST', '/contexts/switch', switchContext, 'none'],
+    ['POST', '/contexts/reload', reloadContext, 'none'],
+    ['POST', '/contexts/unlock', unlockContext, 'none'],
+    ['POST', '/contexts/lock', lockContext, 'none'],
+    ['PUT', '/contexts/protection', setContextProtection, 'none'],
     ['GET', '/namespaces', listNamespaces, 'client'],
     ['GET', '/pods', listPods, 'service'],
     ['GET', '/pods/:namespace/:name', getPod, 'service'],
@@ -4057,13 +4156,32 @@ function contextGuard(req, url, path, isWebSocket) {
     })
 }
 
+/**
+ * ChangesCluster in internal/api/protection.go: everything that is not a GET, except what never reaches the
+ * cluster ("none" in ROUTES) and opening a port forward, plus the shell, which is a GET.
+ */
+const changesCluster = ({ method, pattern, needs }) => (method === 'GET' ? pattern === '/exec' : needs !== 'none' && pattern !== '/tunnels')
+/** The answer to a change while the active context is protected and not unlocked, or null. It runs after routing. */
+function protectionGuard(route, scenarios) {
+    const contextName = state.currentContext
+    const info = protectionInfo(contextName, scenarios.has('protection-damaged'))
+    if (!changesCluster(route) || !info.protected || info.unlockedUntil) return null
+    return new Reply(403, {
+        error: 'CONTEXT_PROTECTED',
+        message: `"${contextName}" is protected, so nothing was changed. Unlock it for a limited time, then try again.`,
+        contextName,
+    })
+}
+
 const requestContext = (url, params, rawBody, scenarios) => ({
     params,
     rawBody,
     empty: scenarios.has('empty'),
+    expired: scenarios.has('expired'),
     desktop: scenarios.has('desktop'),
     restricted: scenarios.has('restricted'),
     noMetrics: scenarios.has('no-metrics'),
+    protectionDamaged: scenarios.has('protection-damaged'),
     /** gin's c.Query: "" when the parameter is absent. */
     query: (name) => url.searchParams.get(name) ?? '',
     /** gin's c.DefaultQuery: the fallback only when the parameter is absent, not when it is empty. */
@@ -4135,6 +4253,8 @@ async function dispatch(req, res) {
     const match = path.startsWith(`${API}/`) ? matchRoute(req.method, path.slice(API.length)) : null
     if (!match) return sendJson(req, res, path, 404, NO_SUCH_ENDPOINT)
     const { route, params } = match
+    const refusedChange = protectionGuard(route, scenarios)
+    if (refusedChange) return sendJson(req, res, path, refusedChange.status, refusedChange.body)
     try {
         const ctx = requestContext(url, params, req.method === 'GET' ? '' : await readBody(req, route.bodyLimit), scenarios)
         ctx.disconnected = () => res.destroyed // the client closed the connection before it was answered
@@ -4196,6 +4316,8 @@ async function upgrade(req, socket, head) {
     const match = path.startsWith(`${API}/`) ? matchRoute(req.method, path.slice(API.length)) : null
     if (!match) return rejectUpgrade(socket, 404, NO_SUCH_ENDPOINT)
     const { route, params } = match
+    const refusedChange = protectionGuard(route, scenarios)
+    if (refusedChange) return rejectUpgrade(socket, refusedChange.status, refusedChange.body)
     const key = req.headers['sec-websocket-key']
     if (!route.handler.websocket || !key || !isWebSocket) return rejectUpgrade(socket, 400, 'Bad Request\n')
     const ctx = requestContext(url, params, '', scenarios)

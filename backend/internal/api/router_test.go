@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -21,12 +22,15 @@ import (
 // fakeCluster is an API server that answers inside the process. Nothing is
 // sent over the network.
 type fakeCluster struct {
+	mu       sync.Mutex // some handlers send requests in parallel
 	requests []string
 	answer   func(r *http.Request) (status int, body string)
 }
 
 func (f *fakeCluster) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.mu.Lock()
 	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+	f.mu.Unlock()
 	status, body := http.StatusInternalServerError, `{}`
 	if f.answer != nil {
 		status, body = f.answer(r)

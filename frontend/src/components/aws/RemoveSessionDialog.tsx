@@ -62,7 +62,7 @@ export function RemoveSessionDialog({ open, onOpenChange, session, mappings }: R
                         </div>
                     ) : null}
                     <p>
-                        Role mappings are kept. The AWS sign-in stored for this start URL is not deleted either, so adding the session again needs no new sign-in until it expires.
+                        Role mappings are kept. The AWS sign-in stored for this start URL is deleted with the session, unless another session uses the same start URL, so adding it again needs a new sign-in.
                     </p>
                 </div>
             }

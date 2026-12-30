@@ -52,6 +52,8 @@ Key areas:
 - `backend/internal/janitor/`: cleanup of expired Bridge-managed access resources.
 - `backend/internal/tunnel/`: in-process Kubernetes port forwards.
 - `backend/internal/streams/`: registry of open log and exec streams, cancelled on context switch and shutdown.
+- `backend/internal/protection/`: which contexts are protected (name rule plus the user's overrides in `~/.bridge/context-protection.json`) and which are unlocked for the moment (memory only).
+- `backend/internal/mcp/`: the read-only MCP server behind `bridge mcp` (stdio, no listener). `backend/internal/filelock/` is the lock file that keeps two Bridge processes from renewing one AWS sign-in at the same moment.
 - `backend/desktop/`: the desktop app, a separate Go module (Wails v3) that runs `internal/server` in-process behind a native window. `package.sh` builds and packages it.
 - `frontend/scripts/mock-api.mjs`: stand-in backend with fixtures for UI work; it must mirror the Go DTOs and error bodies.
 - `frontend/src/api/`: transport functions and WebSocket URL builders.
@@ -70,7 +72,10 @@ Key areas:
 - `ClientManager` is shared process-wide. A context switch changes the cluster used by subsequent client lookups. Existing tunnels, logs, and exec sessions may still hold resources from the previous context, so treat context-switch and token-cache changes as concurrency-sensitive.
 - Clients that depend on the active context must be obtained lazily from `Service` or `ClientManager`; do not capture a stale client/config across context switches.
 - `internal/server` registers `SetOnContextChange` to cancel every open log and exec stream (`streams.ReasonContextSwitched`). Port forwards are not cancelled: a tunnel captures its cluster connection when it is created and keeps pointing at that cluster. Keep both behaviors covered when changing streaming, exec, tunnel, or context code.
+- Storing or deleting an AWS role mapping for the active context rebuilds its connection (`ClientManager.ReloadActiveContext`, also `POST /api/v1/contexts/reload`). Only the identity changes, so streams are not cancelled; they and port forwards keep the credentials they started with.
 - Every cluster request carries the context it was made for (`X-Bridge-Context` header, `context` query parameter on WebSockets). `middleware.ContextGuard` answers 409 `CONTEXT_MISMATCH` when it is not the active one. New cluster routes are guarded by default; exempt a route only when it is not about the active cluster.
+- `middleware` protection guard, after `ContextGuard`: on a protected context that is not unlocked, a request that can change the cluster answers 403 `CONTEXT_PROTECTED`. It is default-deny: every non-GET route counts as a change unless `internal/api/protection.go` lists it with a reason, and `GET /exec` is listed as a change. A new non-GET route is therefore refused on protected contexts until it is classified there; a test fails until it is. The janitor skips a protected context that is locked, so expired grants stay there until an unlock. In the interface a control that changes the cluster is a `GuardedButton`.
+- `internal/mcp` must stay unable to change a cluster: tools see only its read-only `Reader` interface, every tool carries the read-only annotation, the per-context connection refuses every HTTP method but GET and HEAD (and exec, attach, port-forward, proxy and single-Secret reads), and nothing in it returns secret values. It does not use `internal/server` because it serves no HTTP; it must never open a listener. Each tool call names its context and gets a client pinned to it (`k8s` context pool); it never switches another process's context.
 - Error bodies are `{"error": "<STABLE_CODE>", "message": "<readable>"}`. Map Kubernetes errors with the helpers in `handlers/errors.go` rather than answering 500 for everything.
 - Native Bridge SSO (`handlers/aws_sso.go`, `internal/aws/`) is the preferred AWS path. Do not extend legacy `handlers/aws.go` behavior that mutates `~/.aws/config` or invokes the AWS CLI unless the task explicitly concerns legacy compatibility.
 - Preserve JSON field names. Backend DTO changes are API contract changes and require matching frontend type and consumer changes.
@@ -111,6 +116,7 @@ The API includes secret reveal, shell exec, YAML apply, workload mutation, RBAC 
 
 Therefore:
 
+- Do not add a write-capable MCP tool, an unlock path that does not name its context, or a way for the MCP server to unlock a protected context. Protection guards against mistakes and is not an authorization model.
 - Do not weaken or bypass these checks, and do not add CORS headers. A new entry point must go through `internal/server` so it gets the same middleware.
 - Do not expose Bridge to a non-loopback interface or deploy it as a shared service without adding an explicit authorization and transport-security design; session auth alone is one shared secret, not user accounts.
 - Do not exercise mutating endpoints against a real cluster merely as a smoke test. Use pure/unit tests, fake clients, or a disposable cluster unless the user explicitly authorizes the target cluster and operation.

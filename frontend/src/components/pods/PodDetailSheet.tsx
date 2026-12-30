@@ -1,11 +1,14 @@
-import { lazy, Suspense, useState } from 'react'
-import { Box } from 'lucide-react'
+import { lazy, Suspense, useState, type ReactNode } from 'react'
+import { Box, TerminalSquare } from 'lucide-react'
 import { ResourceEvents } from '@/components/events'
 import { PodLogs } from '@/components/logs'
+import { GuardedButton } from '@/components/protection/GuardedButton'
 import { QueryBoundary, ResourceSheet, SheetSections, type ResourceSheetTab } from '@/components/resource'
 import { DetailItem, DetailList, DetailSection, KeyValueList } from '@/components/ui/detail'
 import { Skeleton } from '@/components/ui/skeleton'
+import { EmptyState } from '@/components/ui/state'
 import { StatusDot } from '@/components/ui/status-dot'
+import { useProtectionGate } from '@/context/ProtectionContext'
 import { usePodDetail } from '@/hooks'
 import { formatCount, formatDateTime, formatNumber } from '@/lib/format'
 import { phaseTone } from '@/lib/status'
@@ -83,9 +86,11 @@ export function PodDetailSheet({ pod, open, onOpenChange, isGone = false }: PodD
             content: !canStream
                 ? streamPlaceholder
                 : (
-                    <Suspense fallback={streamPlaceholder}>
-                        <Terminal key={identity} namespace={pod.namespace} podName={pod.name} containers={containers} />
-                    </Suspense>
+                    <ShellGate key={identity}>
+                        <Suspense fallback={streamPlaceholder}>
+                            <Terminal namespace={pod.namespace} podName={pod.name} containers={containers} />
+                        </Suspense>
+                    </ShellGate>
                 ),
         },
     ]
@@ -102,6 +107,30 @@ export function PodDetailSheet({ pod, open, onOpenChange, isGone = false }: PodD
             yaml={{ resourceType: 'pods' }}
             isGone={isGone}
             tabs={tabs}
+        />
+    )
+}
+
+/**
+ * Opens no shell in a locked cluster. After unlocking, the user opens it with the button: unlocking alone
+ * starts nothing. A shell that is open stays open when the cluster is locked again.
+ */
+function ShellGate({ children }: { children: ReactNode }) {
+    const { locked } = useProtectionGate()
+    const [opened, setOpened] = useState(!locked)
+    if (opened) return <>{children}</>
+    return (
+        <EmptyState
+            icon={TerminalSquare}
+            title={locked ? 'This cluster is protected' : 'The cluster is unlocked'}
+            description={locked
+                ? 'A shell can change anything in the container and in the cluster. Unlock the cluster to open one. Logs and events work without unlocking.'
+                : 'You can open a shell in this pod now.'}
+            action={
+                <GuardedButton icon={TerminalSquare} variant="outline" size="sm" onClick={() => setOpened(true)}>
+                    Open shell
+                </GuardedButton>
+            }
         />
     )
 }
